@@ -13,7 +13,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { appendFileSync } from "node:fs";
-import { ANALYST_SYSTEM, analysisMessage, analystInput, isTrivial, reviewPlanOf } from "./intent.ts";
+import { ANALYST_SYSTEM, analysisMessage, analystInput, askPointsOf, isTrivial, reviewPlanOf } from "./intent.ts";
 import { analysisReminder, type ContextFact, intentReminder, PROTOCOL, reviewReminder, workReminder } from "./prompts.ts";
 import { evidenceLog, mergeReviews, parseReview, type Review, REVIEWERS, reviewerInput, reviewMessage } from "./review.ts";
 import {
@@ -25,6 +25,8 @@ import {
 	type LooseEntry,
 	type LooseMessage,
 	modelMatches,
+	type Picture,
+	picturesOf,
 	REVIEW_TYPE,
 	type ReviewDetails,
 	reviewDue,
@@ -46,6 +48,17 @@ const ANALYST_TIMEOUT_MS = 180_000;
 const REVIEW_TIMEOUT_MS = 600_000;
 /** Characters of evidence log per token of the model's context window: at worst a character is a token, so this leaves the reviewer more than half its window. */
 const LOG_SHARE = 0.4;
+/**
+ * Image data, in characters of base64, that one reviewer is sent. Providers cap the size of a
+ * request (the one this was measured on rejects 32 MB), so the newest images that fit are shown.
+ */
+const IMAGE_CHARS = 12_000_000;
+
+/** A text with the images it refers to, each under its label, as one user message: what a model that takes images is sent. */
+const illustrated = (text: string, images: readonly { label: string; picture: Picture }[]) =>
+	images.length === 0
+		? text
+		: [{ type: "text" as const, text }, ...images.flatMap(({ label, picture }) => [{ type: "text" as const, text: `${label}:` }, { type: "image" as const, ...picture }])];
 
 const DEBUG_LOG = process.env["PI_DEEPSEEK_ENHANCE_DEBUG"];
 
@@ -116,18 +129,20 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 	 * Asks the model, in a call of its own, what the user's message asks for and whether the result
 	 * will need a review. Any failure just means no analysis.
 	 */
-	const analyse = async (ctx: ExtensionContext, prompt: string, images: number): Promise<{ content: string; details: IntentDetails } | undefined> => {
+	const analyse = async (ctx: ExtensionContext, prompt: string, pictures: readonly Picture[]): Promise<{ content: string; details: IntentDetails } | undefined> => {
 		const model = ctx.model;
 		if (!model) return undefined;
+		// The analyst reads what the user sent, images included, when the model can.
+		const shown = model.input.includes("image") ? pictures.map((picture, index) => ({ label: `image ${index + 1}`, picture })) : [];
 		const entries = ctx.sessionManager.getBranch() as LooseEntry[];
 		const lastReply = textOf([...entries].reverse().find((entry) => entry.message?.role === "assistant" && textOf(entry.message.content).trim())?.message?.content);
-		const input = analystInput(digest(userTexts(entries)), clip(lastReply.trim(), REQUEST_CHARS), clip(prompt, 5 * REQUEST_CHARS), images);
+		const input = analystInput(digest(userTexts(entries)), clip(lastReply.trim(), REQUEST_CHARS), clip(prompt, 5 * REQUEST_CHARS), pictures.length, shown.length > 0);
 		if (ctx.hasUI) ctx.ui.setStatus(NAME, `${NAME}: reading the request…`);
 		try {
 			const reply = await ctx.modelRegistry
 				.streamSimple(
 					model,
-					{ systemPrompt: ANALYST_SYSTEM, messages: [{ role: "user", content: input, timestamp: Date.now() }] },
+					{ systemPrompt: ANALYST_SYSTEM, messages: [{ role: "user", content: illustrated(input, shown), timestamp: Date.now() }] },
 					{ reasoning: "max", signal: AbortSignal.timeout(ANALYST_TIMEOUT_MS) },
 				)
 				.result();
@@ -138,7 +153,8 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 			trivialRun = isTrivial(text);
 			const content = analysisMessage(text);
 			const plan = reviewPlanOf(text);
-			return content ? { content, details: plan === undefined ? {} : { review: plan } } : undefined;
+			const ask = askPointsOf(text);
+			return content ? { content, details: { ...(plan === undefined ? {} : { review: plan }), ...(ask.length > 0 ? { ask } : {}) } } : undefined;
 		} catch (error) {
 			debug("analysis", { error: String(error) });
 			return undefined;
@@ -151,7 +167,7 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 	 * Puts finished work before judges that did not do it: every reviewer at once, each with its one
 	 * question. A reviewer that gives no verdict is asked once more. A string: why no verdict could be had.
 	 */
-	const review = async (ctx: ExtensionContext, input: string): Promise<Review | string> => {
+	const review = async (ctx: ExtensionContext, input: ReturnType<typeof illustrated>): Promise<Review | string> => {
 		const model = ctx.model;
 		if (!model) return "no model is selected";
 		if (ctx.hasUI) ctx.ui.setStatus(NAME, `${NAME}: reviewing the work…`);
@@ -164,7 +180,7 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 					const reply = await ctx.modelRegistry
 						.streamSimple(model, { systemPrompt: reviewer.system, messages: [{ role: "user", content: input, timestamp: Date.now() }] }, { reasoning: "max", signal })
 						.result();
-					debug("reviewer", { reviewer: reviewer.name, attempt, stop: reply.stopReason, chars: input.length, reasoning: reply.usage.reasoning, output: reply.usage.output });
+					debug("reviewer", { reviewer: reviewer.name, attempt, stop: reply.stopReason, reasoning: reply.usage.reasoning, output: reply.usage.output });
 					pi.appendUsage?.({ kind: REVIEW_TYPE, provider: reply.provider, model: reply.model, usage: reply.usage });
 					const parsed = reply.stopReason === "stop" ? parseReview(textOf(reply.content)) : undefined;
 					if (parsed) return parsed;
@@ -212,7 +228,7 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 		runFirstUser = userTexts(ctx.sessionManager.getBranch() as LooseEntry[]).length;
 		trivialRun = false;
 		if (event.messageType !== "user" || !event.prompt.trim() || promptSource === "extension") return;
-		const analysis = await analyse(ctx, event.prompt, event.images?.length ?? 0);
+		const analysis = await analyse(ctx, event.prompt, picturesOf(event.images));
 		if (!analysis) return;
 		counts.analyses++;
 		return { message: { customType: INTENT_TYPE, content: analysis.content, display: true, details: analysis.details } };
@@ -252,6 +268,7 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 				failStreak: run.failStreak,
 				...(checkpoint ? { checkpoint: digest(earlier) } : {}),
 				...(slowSeconds >= SLOW_CALL_SECONDS ? { slowSeconds } : {}),
+				ask: run.askPoints,
 				...(context ? { context } : {}),
 			});
 		}
@@ -282,20 +299,23 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 		// The judge reads the request as fully as the analyst did, and as much of the log as leaves it room to think.
 		const { requests, earlier } = history(ctx, messages, 5 * REQUEST_CHARS);
 		const logChars = Math.floor((ctx.model?.contextWindow ?? 128_000) * LOG_SHARE);
+		// The judges see what the worker saw: the user's images first, then the newest the calls returned.
+		const sees = ctx.model?.input.includes("image") === true;
+		const asked = (sees ? run.requestPictures : []).map((picture, index) => ({ label: `request image ${index + 1}`, picture }));
+		const evidence = evidenceLog(run.run, logChars, sees ? IMAGE_CHARS - asked.reduce((total, { picture }) => total + picture.data.length, 0) : 0);
 		const round = run.reviews.length + 1;
 		const previous = run.reviews[run.reviews.length - 1];
-		const outcome = await review(
-			ctx,
-			reviewerInput({
-				earlier: digest(earlier),
-				replyBefore: clip(run.replyBefore, REQUEST_CHARS),
-				requests,
-				criteria: run.criteria,
-				previousGaps: previous?.gaps ?? [],
-				finalAnswer: run.finalAnswer,
-				log: evidenceLog(run.run, logChars),
-			}),
-		);
+		const input = reviewerInput({
+			earlier: digest(earlier),
+			replyBefore: clip(run.replyBefore, REQUEST_CHARS),
+			requests,
+			requestImages: asked.length,
+			criteria: run.criteria,
+			previousGaps: previous?.gaps ?? [],
+			finalAnswer: run.finalAnswer,
+			log: evidence.text,
+		});
+		const outcome = await review(ctx, illustrated(input, [...asked, ...evidence.images]));
 		counts.reviews++;
 		let details: ReviewDetails;
 		let text = "";
@@ -310,7 +330,7 @@ export default function deepseekEnhance(pi: ExtensionAPI): void {
 			const gapCounts = [...run.reviews.filter((earlierReview) => earlierReview.verdict === "revise").map((earlierReview) => earlierReview.gaps.length), outcome.gaps.length];
 			details = { verdict: stalled(gapCounts) ? "stalled" : "revise", gaps: outcome.gaps };
 		}
-		debug("review", { round, verdict: details.verdict, gaps: details.gaps.length });
+		debug("review", { round, verdict: details.verdict, gaps: details.gaps.length, images: asked.length + evidence.images.length });
 		// Sent as a message, not returned as a boundary entry: a client draws a message as it arrives,
 		// and an entry only when it next reads the session. pi appends it once this boundary is done.
 		pi.sendMessage({ customType: REVIEW_TYPE, content: reviewMessage(details, round, text), display: true, details }, { triggerTurn: false });

@@ -6,11 +6,11 @@
  * given a standard instead of a quota: the user's words, read with the analysis written before the
  * work began, against the log of what was actually run and observed.
  */
-import { clip, type LooseMessage, type ReviewDetails, textOf } from "./state.ts";
+import { clip, type LooseMessage, type Picture, picturesOf, type ReviewDetails, textOf } from "./state.ts";
 
 const HEAD = `You review an agent's finished work before it is handed to the user. The agent does not judge its own work: you do.
 
-You are shown the user's messages, an analysis of the request written before the work began, the agent's final answer, and the log of every tool call the agent made with what it returned. The log is the only evidence there is. You cannot run anything. Neither the agent nor the user sees the log as you do: name a call by what it ran.
+You are shown the user's messages, an analysis of the request written before the work began, the agent's final answer, and the log of every tool call the agent made with what it returned. The log is the only evidence there is. You cannot run anything. Neither the agent nor the user sees the log as you do: name a call by what it ran. The images the user sent and the images the agent's calls returned follow the log, each under the label the log gives it; an image marked as not shown is evidence you do not have.
 
 The user's words are the standard. The analysis is a reading of them, made without seeing any file: it shows what proof to look for. Where it asks for more than the user did, or the log shows it guessed wrong about the project, the user's words win.`;
 
@@ -82,14 +82,21 @@ export function parseReview(reply: string): Review | undefined {
 const FULL_CHARS = 6000;
 const SHORT_CHARS = 300;
 
+export interface Evidence {
+	/** The log, with a label wherever a call returned an image. */
+	text: string;
+	/** The images the log labels, in its order. */
+	images: { label: string; picture: Picture }[];
+}
+
 /**
  * Every tool call of a run with what it returned, oldest first. When the whole does not fit, the
  * oldest calls are shortened first (each says how much it lost) and dropped last: what was done
  * stays visible for as long as it can, and what the final answer rests on is usually what was
- * observed last.
+ * observed last. Images follow the same rule: the newest that fit in `maxImageChars` of data.
  */
-export function evidenceLog(run: readonly LooseMessage[], maxChars: number): string {
-	const calls: { name: string; args: string; result?: { text: string; failed: boolean; images: number } }[] = [];
+export function evidenceLog(run: readonly LooseMessage[], maxChars: number, maxImageChars = 0): Evidence {
+	const calls: { name: string; args: string; result?: { text: string; failed: boolean; pictures: { picture: Picture; label?: string }[] } }[] = [];
 	const byId = new Map<string, number>();
 	let unanswered = 0;
 	for (const message of run) {
@@ -104,15 +111,25 @@ export function evidenceLog(run: readonly LooseMessage[], maxChars: number): str
 			while (unanswered < calls.length && calls[unanswered]?.result !== undefined) unanswered++;
 			const call = calls[known ?? unanswered];
 			if (!call) continue;
-			const images = Array.isArray(message.content) ? message.content.filter((part) => part?.type === "image").length : 0;
-			call.result = { text: textOf(message.content).trim(), failed: message.isError === true, images };
+			call.result = { text: textOf(message.content).trim(), failed: message.isError === true, pictures: picturesOf(message.content).map((picture) => ({ picture })) };
 		}
 	}
-	if (calls.length === 0) return "(the agent ran no tool in this run)";
+	if (calls.length === 0) return { text: "(the agent ran no tool in this run)", images: [] };
+	const pictures = calls.flatMap((call) => call.result?.pictures ?? []);
+	let room = maxImageChars;
+	const fits = new Set<object>();
+	for (const entry of [...pictures].reverse()) {
+		if (entry.picture.data.length > room) break;
+		room -= entry.picture.data.length;
+		fits.add(entry);
+	}
+	let shownPictures = 0;
+	for (const entry of pictures) if (fits.has(entry)) entry.label = `image ${++shownPictures}`;
 	const render = (index: number, chars: number) => {
 		const call = calls[index];
 		const result = call?.result;
-		const shown = result ? `${result.failed ? "(failed) " : ""}${clip(result.text, chars) || "(no output)"}${result.images > 0 ? ` [${result.images} image(s), not shown]` : ""}` : "(no result)";
+		const marks = (result?.pictures ?? []).map((entry) => ` [${entry.label ?? "an image, not shown"}]`).join("");
+		const shown = result ? `${result.failed ? "(failed) " : ""}${clip(result.text, chars) || "(no output)"}${marks}` : "(no result)";
 		// No numbering: the reviewers would cite it, and nobody else can look a number up.
 		return `${call?.name} ${clip(call?.args ?? "", chars)}\n→ ${shown}`;
 	};
@@ -126,7 +143,11 @@ export function evidenceLog(run: readonly LooseMessage[], maxChars: number): str
 	let dropped = 0;
 	for (; dropped < lines.length - 1 && size > maxChars; dropped++) size -= (lines[dropped]?.length ?? 0) + 2;
 	const shown = lines.slice(dropped).join("\n\n");
-	return dropped > 0 ? `[the first ${dropped} of ${calls.length} calls are not shown]\n\n${shown}` : shown;
+	const images = calls
+		.slice(dropped)
+		.flatMap((call) => call.result?.pictures ?? [])
+		.flatMap((entry) => (entry.label ? [{ label: entry.label, picture: entry.picture }] : []));
+	return { text: dropped > 0 ? `[the first ${dropped} of ${calls.length} calls are not shown]\n\n${shown}` : shown, images };
 }
 
 export interface ReviewerInput {
@@ -136,6 +157,8 @@ export interface ReviewerInput {
 	replyBefore: string;
 	/** This run's user messages, verbatim. */
 	requests: readonly string[];
+	/** How many images came with them and are shown to the reviewer. */
+	requestImages?: number;
 	/** The intent analysis written before the work began. Empty: none was written. */
 	criteria: string;
 	/** What the previous review of this run asked for. */
@@ -150,7 +173,8 @@ export function reviewerInput(input: ReviewerInput): string {
 	const parts: string[] = [];
 	if (input.earlier.length > 0) parts.push(`The user's earlier messages in this session, oldest first (their rules still hold):\n${quoted(input.earlier)}`);
 	if (input.replyBefore) parts.push(`The agent's last reply before the request (the request may refer to it):\n${input.replyBefore}`);
-	parts.push(`The user's request (verbatim; a later message corrects an earlier one):\n${quoted(input.requests)}`);
+	const attached = input.requestImages ? ` Its ${input.requestImages} image(s) follow the log as "request image 1" and so on.` : "";
+	parts.push(`The user's request (verbatim; a later message corrects an earlier one).${attached}\n${quoted(input.requests)}`);
 	parts.push(`The analysis of the request, written before the work began:\n${input.criteria || "(none was written: judge against the user's words)"}`);
 	if (input.previousGaps.length > 0) parts.push(`The gaps the previous review found (check that each one is closed):\n${input.previousGaps.map((gap) => `- ${gap}`).join("\n")}`);
 	parts.push(`The agent's final answer:\n${input.finalAnswer || "(empty)"}`);

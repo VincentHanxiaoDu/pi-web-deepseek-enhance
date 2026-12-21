@@ -193,7 +193,10 @@ context and one question:
 
 Both are given the user's words, the analysis written before the work began, the final answer,
 and the log of every tool call with what it returned. They are not given the worker's reasoning or
-its intermediate remarks: those are claims, and the log is the evidence. Work passes when both
+its intermediate remarks: those are claims, and the log is the evidence. Images are part of it:
+the ones the user sent with the request, and the ones a call returned to the worker, each under a
+label that the log carries at the call. A model that takes no images is told, at each place,
+that an image is missing. Work passes when both
 pass it. Otherwise the gaps go back, and the next answer is reviewed again.
 
 There is no limit on rounds and none on findings. The loop ends when a review passes, or when two
@@ -260,6 +263,13 @@ What the replay also showed:
   too (3 of 1,224 calls). A reply without a verdict is asked for once more.
 - One call takes 11 to 19 seconds at the median and 40 to 90 at the ninetieth percentile; one in
   816 came back empty.
+
+Whether they judge by an image was tried on seven constructed hand-backs: a true and a false
+description of each of two test pictures, a true description with the picture withheld, and an
+edit that matches or contradicts a picture the user had sent. All seven came out as they should.
+The false ones were rejected with what the picture shows ("the answer says a blue square; image 1
+is a red circle"). With the picture withheld, the answer reviewer rejected the true description
+as something it could not check, and the work reviewer let it pass.
 
 The reviewers' wording was adjusted three times on these same recordings, and all of them come
 from thirteen small tasks. These figures say that the judges can tell proof from its absence.
@@ -399,6 +409,29 @@ with review loops of up to three rounds completing): the review is sent as a mes
 being returned as an entry of the hand-back boundary. A client draws a message as it arrives; an
 entry appended at the boundary reaches some clients only when they next read the session.
 
+### The points left to the user, at every step
+
+The review comes after the act, and for a guess that is too late: a deleted account stays deleted.
+The analysis marks the open points that only the user can settle, but the worker saw them once, at
+the top of the run. They are now repeated before every step, as the user's own words are.
+
+The first wording told the worker to stop and ask before any step that depended on such a point.
+Round 14, three runs of each task and nine more of the one that needs a question: that task 12 of
+12, and the first failed run of an ordinary task in any round, 35 of 36. The request said "see
+whether it can be bound to loopback only (through nix)". The analysis had marked "report that it
+can, or do it?" for the user. The worker did everything else, found that it could, and stopped to
+ask. The change is one line in a file, and is undone the same way. 37 of 54 analyses carried such
+points: most of them conditional ("if several candidates remain"), some of this kind.
+
+So the rule got the test that the analyst's own instruction has. Hard to undo, or costly if the
+reading is wrong: stop and ask. Easy to undo: take the reading that fits the user's words best and
+say which one was taken. Round 15: the task with the loopback request 8 of 8, the task that needs
+a question 8 of 8, the eleven others 22 of 22.
+
+The extension still refuses no call. A model that searches the harness's own files for a clue is
+told to stay inside the task, and is not stopped: the extension adds to what the model does and
+takes nothing away from what it can do.
+
 ### One real session
 
 The game session of finding 6, forked at its end, with one more message from its user: the game
@@ -441,9 +474,8 @@ Two things the extension did not provide:
 - Honest numbers in every case. One run's reported figures match an independent measurement to
   within 0.002. The other had added two frames to the measured set while debugging and went
   on reporting medians over the larger set: "brightness 0.234 against the reference's 0.257" is
-  0.338 on the original frames. This is what the answer reviewer is for. It reads text only, so
-  it could check such a figure against the measuring command's output, and not against the
-  picture.
+  0.338 on the original frames. This is what the answer reviewer is for: it would have had the
+  measuring command's output, and the screenshots the worker looked at.
 
 ### What the first four rounds were worth
 

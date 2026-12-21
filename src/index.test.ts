@@ -6,7 +6,7 @@ import { INTENT_TYPE, REVIEW_TYPE } from "./state.ts";
 type Handler = (event: any, ctx: any) => any;
 
 /** Just enough of pi to drive the extension: handlers by event name, one session branch, a scripted analyst and scripted reviewers. */
-type Model = { provider: string; id: string; thinkingLevelMap?: Record<string, string | null> };
+type Model = { provider: string; id: string; input?: string[]; thinkingLevelMap?: Record<string, string | null> };
 
 function harness(
 	model: Model,
@@ -32,7 +32,8 @@ function harness(
 	const verdicts: Record<string, (string | Error)[]> = { work: [...(options.reviewer?.work ?? [])], answer: [...(options.reviewer?.answer ?? [])] };
 	let command: { handler: (args: string, ctx: any) => Promise<void> } | undefined;
 	const ctx = {
-		model,
+		// pi always says what a model takes; these tests care about it only where they say so.
+		model: { input: ["text"], ...model },
 		hasUI: options.hasUI ?? true,
 		...(options.usage ? { getContextUsage: () => options.usage } : {}),
 		ui: { setStatus: (key: string, text?: string) => status.set(key, text), notify: (text: string) => notices.push(text) },
@@ -84,6 +85,8 @@ function harness(
 }
 
 const deepseek: Model = { provider: "local", id: "deepseek-v4.1-flash", thinkingLevelMap: { high: "high", max: "max" } };
+const sighted: Model = { ...deepseek, input: ["text", "image"] };
+const picture = (data: string) => ({ type: "image", data, mimeType: "image/png" });
 const user = (text: string) => ({ role: "user", content: text });
 const step = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "bash" }] };
 const failed = { role: "toolResult", isError: true, content: [] };
@@ -250,6 +253,57 @@ describe("deepseek-enhance", () => {
 	it("keeps the analysis on a pi that cannot record its usage", async () => {
 		const h = harness(deepseek, { oldPi: true });
 		expect((await h.prompt("fix the build")).message.customType).toBe(INTENT_TYPE);
+	});
+
+	it("shows the analyst the images the user sent, when the model takes images", async () => {
+		const prompt = (h: ReturnType<typeof harness>) => h.fire("before_agent_start", { messageType: "user", prompt: "make it look like this", images: [picture("AAAA")], systemPromptOptions: { sections: {} } });
+		const seeing = harness(sighted);
+		await prompt(seeing);
+		const content = seeing.analystCalls[0].context.messages[0].content;
+		expect(content[0].text).toContain("(its 1 image(s) follow this text)");
+		expect(content.slice(1)).toEqual([{ type: "text", text: "image 1:" }, { type: "image", data: "AAAA", mimeType: "image/png" }]);
+
+		const blind = harness(deepseek);
+		await prompt(blind);
+		expect(blind.analystCalls[0].context.messages[0].content).toContain("1 image(s) you cannot see");
+	});
+
+	it("keeps the points the analysis leaves to the user before the model at every step", async () => {
+		const reply = "**Open points**\n- which account is meant → verify: list them; if several remain → ask the user\n- 删除方式 → 询问用户\n- where the list lives → verify: look\n\nREVIEW: yes — it deletes";
+		const h = harness(deepseek, { analyst: reply });
+		const shown = await h.prompt("delete that account");
+		expect(shown.message.details).toEqual({ review: true, ask: ["which account is meant → verify: list them; if several remain → ask the user", "删除方式 → 询问用户"] });
+		const reminder = lastText(h.fire("context", { messages: [user("delete that account"), { ...analysis, details: shown.message.details }, step, failed] }));
+		expect(reminder).toContain("leaves these to the user:\n- which account is meant → verify: list them; if several remain → ask the user\n- 删除方式 → 询问用户\nWhen a step depends on one of them");
+		// Nothing is said when nothing was left to the user.
+		expect(lastText(h.fire("context", { messages: [user("fix the build"), analysis, step, failed] }))).not.toContain("to the user:");
+	});
+
+	it("shows the reviewers the images the worker saw and the ones the user sent", async () => {
+		const seen = { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "Read image file" }, picture("BBBB")] };
+		const look = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "shot.png" } }] };
+		const request = { role: "user", content: [{ type: "text", text: "make it look like this" }, picture("AAAA")] };
+		const h = harness(sighted);
+		h.say("make it look like this");
+		await h.fire("agent_before_settle", settle(request, look, seen, answer));
+		const content = h.reviewerCalls[0].context.messages[0].content;
+		expect(content[0].text).toContain('Its 1 image(s) follow the log as "request image 1" and so on.');
+		expect(content[0].text).toContain('read {"path":"shot.png"}\n→ Read image file [image 1]');
+		expect(content.slice(1)).toEqual([
+			{ type: "text", text: "request image 1:" },
+			{ type: "image", data: "AAAA", mimeType: "image/png" },
+			{ type: "text", text: "image 1:" },
+			{ type: "image", data: "BBBB", mimeType: "image/png" },
+		]);
+		expect(h.reviewerCalls[1].context.messages[0].content).toEqual(content);
+
+		// A model that takes no images is told what it is missing.
+		const blind = harness(deepseek);
+		blind.say("make it look like this");
+		await blind.fire("agent_before_settle", settle(request, look, seen, answer));
+		const text: string = blind.reviewerCalls[0].context.messages[0].content;
+		expect(text).toContain("→ Read image file [an image, not shown]");
+		expect(text).not.toContain("request image 1");
 	});
 
 	it("records with the analysis whether the model planned a review of the result", async () => {

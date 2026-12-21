@@ -97,6 +97,8 @@ export interface WorkReminderInput {
 	checkpoint?: readonly string[];
 	/** Seconds the slowest call of the last round took, when that was long. The model cannot see durations itself. */
 	slowSeconds?: number;
+	/** The open points the analysis of the request leaves to the user. */
+	ask?: readonly string[];
 	context?: ContextFact;
 }
 
@@ -105,6 +107,11 @@ export function workReminder(input: WorkReminderInput): string {
 	const parts: string[] = [];
 	if (input.requests.length > 0) {
 		parts.push(`You are working on this (the user's words, verbatim; a later message corrects an earlier one):\n${quoted(input.requests)}`);
+	}
+	if (input.ask && input.ask.length > 0) {
+		parts.push(
+			`The analysis of the request leaves these to the user:\n${input.ask.map((point) => `- ${point}`).join("\n")}\nWhen a step depends on one of them and neither what you observed nor what the user said settles it: if the step is hard to undo, or a wrong reading would cost the user, stop and ask first, with a question tool if you have one, otherwise by ending your turn on the question. If it is easy to undo, take the reading that fits the user's words best and say in your answer which one you took. Do first whatever does not depend on it.`,
+		);
 	}
 	if (input.failStreak >= 3) {
 		parts.push(

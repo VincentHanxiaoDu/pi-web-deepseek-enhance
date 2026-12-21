@@ -39,16 +39,17 @@ Reply in the user's language, in exactly this shape, with the four headings tran
 
 REVIEW: yes — <why, in a few words>
 
-Write that last line as "REVIEW: yes" or "REVIEW: no", untranslated. Each open point gets exactly one of the three endings. "Ask the user" is for a choice observation cannot make, where the readings lead to different results and guessing wrong would be costly, hard to undo, or would expose something. Write "-" under a heading that has nothing.
+Write that last line as "REVIEW: yes" or "REVIEW: no", untranslated. Each open point gets exactly one of the three endings, and the ending "→ ask the user" stays in these English words: the agent is shown those points again before every step. "Ask the user" is for a choice observation cannot make, where the readings lead to different results and guessing wrong would be costly, hard to undo, or would expose something. Write "-" under a heading that has nothing.
 Reply with the single word ${TRIVIAL} when the message is small talk, an acknowledgement, or a follow-up so simple and unambiguous that analysis adds nothing.`;
 
 /** What the analyst reads. It is kept small on purpose: the reading depends on the user's words, not on tool output. */
-export function analystInput(earlier: readonly string[], lastReply: string, message: string, images: number): string {
+export function analystInput(earlier: readonly string[], lastReply: string, message: string, images: number, visible = false): string {
 	const parts: string[] = [];
 	if (earlier.length > 0) parts.push(`The user's earlier messages, oldest first:\n${earlier.map((text) => `- "${text}"`).join("\n")}`);
 	if (lastReply) parts.push(`The agent's last reply:\n${lastReply}`);
 	if (parts.length === 0) parts.push("There is no earlier conversation: this is the first message of the session.");
-	parts.push(`The user's new message${images > 0 ? ` (it also carries ${images} image(s) you cannot see)` : ""}:\n${message}`);
+	const attached = images === 0 ? "" : visible ? ` (its ${images} image(s) follow this text)` : ` (it also carries ${images} image(s) you cannot see)`;
+	parts.push(`The user's new message${attached}:\n${message}`);
 	return parts.join("\n\n");
 }
 
@@ -57,6 +58,19 @@ export function reviewPlanOf(reply: string): boolean | undefined {
 	// The analysis is written in the user's language, and now and then the answer is too.
 	const match = reply.match(/^[\s*_>-]*REVIEW\**\s*[:：]\s*\**\s*(yes|no|是|否)/im);
 	return match ? ["yes", "是"].includes(match[1]?.toLowerCase() ?? "") : undefined;
+}
+
+// shortcut: besides the English ending the analyst is asked for, only its usual Chinese renderings are recognised; add a language when its analyses are seen to translate the ending.
+const ASK = /ask the user|询问用户|问用户/i;
+const POINT = /^(?:[-*•]|\d+[.)])\s+/;
+
+/** The open points the analysis leaves to the user, each as the analyst wrote it. */
+export function askPointsOf(reply: string): string[] {
+	return reply
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => POINT.test(line) && ASK.test(line))
+		.map((line) => line.replace(POINT, ""));
 }
 
 export function isTrivial(reply: string): boolean {

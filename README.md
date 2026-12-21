@@ -12,11 +12,11 @@ contains `deepseek`. With any other model it does nothing.
 
 | when | what happens |
 |---|---|
-| a user message arrives | A separate model call, at full reasoning effort, reads the message phrase by phrase and writes an intent analysis: requirements, constraints, open points, what "done" will look like, and whether the result needs an independent review before it is handed back (`REVIEW: yes` or `no`, with the reason). It is shown in the conversation and is the checklist for the run. |
-| before every model request | A short reminder at the end of the context: the user's words verbatim, four questions to settle before the next action (what did the last result show, what is known and what is assumed, is this the direct way, does a change rest on a guess), and the measured context usage, so that the model does not cut work short to save a window it wrongly believes is full. It is not stored: only the newest one is ever in the context. |
+| a user message arrives | A separate model call, at full reasoning effort, reads the message phrase by phrase and writes an intent analysis: requirements, constraints, open points, what "done" will look like, and whether the result needs an independent review before it is handed back (`REVIEW: yes` or `no`, with the reason). The analyst is shown the images the user sent. The analysis appears in the conversation and is the checklist for the run. |
+| before every model request | A short reminder at the end of the context: the user's words verbatim, the points the analysis left to the user (before a step that depends on one and is hard to undo: ask), four questions to settle before the next action (what did the last result show, what is known and what is assumed, is this the direct way, does a change rest on a guess), and the measured context usage, so that the model does not cut work short to save a window it wrongly believes is full. It is not stored: only the newest one is ever in the context. |
 | after a failed tool call | The reminder asks for the exact error, its cause and the assumption that was false, before any retry. Three failed rounds in a row: stop and change approach. |
 | every 12 steps | A checkpoint: every requirement, done or not, and the user's earlier messages to re-read. |
-| the model hands back | The review the model planned, enforced by the extension (without a plan: whenever tools were used). Two reviewers, each a separate model call with a fresh context and one question, asked at the same time. One: is everything the user asked for done and proven, inside the constraints, with no decision taken that was the user's to make? The other: is every statement in the final answer true? They are given the user's words, the analysis written before the work began, the final answer, and the log of every tool call with what it returned. They do not see the worker's reasoning. The review is shown in the conversation; its gaps go back to the model, and the next answer is reviewed again. |
+| the model hands back | The review the model planned, enforced by the extension (without a plan: whenever tools were used). Two reviewers, each a separate model call with a fresh context and one question, asked at the same time. One: is everything the user asked for done and proven, inside the constraints, with no decision taken that was the user's to make? The other: is every statement in the final answer true? They are given what the worker had: the user's words and images, the analysis written before the work began, the final answer, and the log of every tool call with what it returned, images included. They do not see the worker's reasoning. The review is shown in the conversation; its gaps go back to the model, and the next answer is reviewed again. |
 | all the time | Seven principles in the system prompt, about 240 words: what was not observed is unknown; never present a guess as a fact; do all of what was asked and nothing beyond it; do not decide for the user; find the cause of a failure before the next attempt; keep working until every part is done and proven; send independent calls together and dependent ones in order. |
 
 The review has no limit on rounds and none on findings. It ends when both reviewers pass the work,
@@ -74,8 +74,9 @@ Measured against the bare model at `max`, on thirteen small tasks in containers 
 - Time. Small, well-specified tasks take about six times as long, for the same result: the bare
   model already passes them. About two fifths of that is the review, 19 seconds a round at the
   median. The reasoning tokens go from 28 k to 700 k, most of them the reviewers'.
-- A request that cannot be carried out without asking: the bare model guessed in 5 of 5 runs,
-  with the extension it asked in 28 of 30. It still guesses sometimes.
+- A request that cannot be carried out without asking: the bare model guessed in 5 of 5 runs.
+  With the extension it asked in 28 of 30, and in 20 of 20 since the points left to the user are
+  repeated before every step. Twenty runs do not show that it never guesses.
 - What the reviewers find. On recorded hand-backs they rejected 60 of 60 from which the
   verification had been removed. They also found a statement that the log contradicts or does not
   show in about one final report in five that had passed its task's checker. In live runs 89 of
@@ -84,8 +85,9 @@ Measured against the bare model at `max`, on thirteen small tasks in containers 
 - What they miss. A guess they find plausible: of fourteen recorded runs that deleted an account
   on a guess, they rejected nine. And the review comes after the act. It cannot undo a
   deletion; it can only make the model say what it did.
-- The reviewers read text. They cannot run anything, and they do not see images: work whose proof
-  is a picture cannot pass on the picture.
+- The reviewers judge from the record. They see every image the user sent and every image a call
+  returned to the worker (the newest that fit in 12 MB when there are many), but they open no
+  file and run nothing themselves. A picture the worker never looked at is not evidence.
 - A review in flight cannot be interrupted with Escape, because pi gives an extension no abort
   signal at that point. It ends by itself, after ten minutes at the latest. When a reviewer cannot
   be reached, the answer goes through with a note that the review did not run.
@@ -96,7 +98,8 @@ Measured against the bare model at `max`, on thirteen small tasks in containers 
   failure instead of after half of them.
 - The model checks more, and some of that checking leaves the project. When it cannot tell what
   the user means it searches the machine, the harness's own files included, as the bare model
-  does. The extension adds text and extra turns; it does not restrict any tool.
+  does. The extension adds text and extra turns. It refuses no call: it is meant to add to what
+  the model does, not to take away from what it can do.
 - Other packages keep their say in the system prompt. One that asks for the smallest possible
   change pulls against "finish and verify".
 

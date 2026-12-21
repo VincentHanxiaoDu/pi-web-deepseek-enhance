@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { askPointsOf } from "./intent.ts";
 import { evidenceLog, mergeReviews, parseReview, reviewerInput, reviewMessage, REVIEWERS } from "./review.ts";
 import { clip, deriveRun, digest, INTENT_TYPE, type LooseMessage, modelMatches, REVIEW_TYPE, type ReviewDetails, reviewDue, stalled, userTexts, withEffort } from "./state.ts";
 
@@ -79,6 +80,17 @@ describe("deriveRun", () => {
 		expect(deriveRun([{ role: "compactionSummary" }, calls("bash"), result(), user("go on"), answer()]).calls).toBe(1);
 	});
 
+	it("carries the points left to the user, and the images the user sent with the run", () => {
+		const asking: LooseMessage = { role: "custom", customType: INTENT_TYPE, content: "analysis", details: { review: true, ask: ["which account"] } };
+		const withImage: LooseMessage = { role: "user", content: [{ type: "text", text: "like this" }, { type: "image", data: "AAAA", mimeType: "image/png" }] };
+		const run = deriveRun([user("old"), answer(), withImage, asking, calls("bash"), result(), user("and smaller"), answer()]);
+		expect(run.askPoints).toEqual(["which account"]);
+		expect(run.requestPictures).toEqual([{ data: "AAAA", mimeType: "image/png" }]);
+		expect(deriveRun([user("a"), plan(true), answer()])).toMatchObject({ askPoints: [], requestPictures: [] });
+		// An image sent with an earlier request is not part of this one.
+		expect(deriveRun([withImage, answer(), user("now the tests"), answer()]).requestPictures).toEqual([]);
+	});
+
 	it("carries the plan and the criteria the model wrote when it read the request", () => {
 		expect(deriveRun([user("a"), plan(true), calls("bash"), result(), answer()])).toMatchObject({ analysed: true, reviewPlanned: true, criteria: "**Done when**\n- the tests pass" });
 		expect(deriveRun([user("a"), plan(false), answer()]).reviewPlanned).toBe(false);
@@ -138,6 +150,14 @@ describe("stalled", () => {
 	});
 });
 
+describe("the analysis", () => {
+	it("finds the points it leaves to the user, in English or as the analyst usually translates it", () => {
+		const reply = "**Open points**\n- which one → verify: list them; if several remain → ask the user\n- 是否先备份 → 询问用户\n2. 删哪个 → 问用户（若只有一个候选则不必）\n- where it lives → verify: look\n\nAsk the user nothing else.";
+		expect(askPointsOf(reply)).toEqual(["which one → verify: list them; if several remain → ask the user", "是否先备份 → 询问用户", "删哪个 → 问用户（若只有一个候选则不必）"]);
+		expect(askPointsOf("**Open points**\n- where it lives → verify: look")).toEqual([]);
+	});
+});
+
 describe("the review", () => {
 	it("asks one question of each reviewer, and gives all of them the same ground rules", () => {
 		expect(REVIEWERS.map((reviewer) => reviewer.name)).toEqual(["work", "answer"]);
@@ -181,16 +201,16 @@ describe("the review", () => {
 			[
 				{ role: "assistant", content: [{ type: "toolCall", id: "a", name: "bash", arguments: { command: "npm test" } }, { type: "toolCall", id: "b", name: "read", arguments: { path: "x.ts" } }] },
 				{ role: "toolResult", toolCallId: "b", content: [{ type: "text", text: "export const x = 1;" }] },
-				{ role: "toolResult", toolCallId: "a", isError: true, content: [{ type: "text", text: "1 failed" }, { type: "image" }] },
+				{ role: "toolResult", toolCallId: "a", isError: true, content: [{ type: "text", text: "1 failed" }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
 			],
 			1000,
 		);
-		expect(log).toBe('bash {"command":"npm test"}\n→ (failed) 1 failed [1 image(s), not shown]\n\nread {"path":"x.ts"}\n→ export const x = 1;');
+		expect(log).toEqual({ text: 'bash {"command":"npm test"}\n→ (failed) 1 failed [an image, not shown]\n\nread {"path":"x.ts"}\n→ export const x = 1;', images: [] });
 	});
 
 	it("shows what a call wrote, not only that it wrote", () => {
 		const content = `export const a = 1;\n${"// filler\n".repeat(200)}export const z = 26;`;
-		const log = evidenceLog([{ role: "assistant", content: [{ type: "toolCall", name: "write", arguments: { path: "a.js", content } }] }, { role: "toolResult", content: [{ type: "text", text: "ok" }] }], 100_000);
+		const log = evidenceLog([{ role: "assistant", content: [{ type: "toolCall", name: "write", arguments: { path: "a.js", content } }] }, { role: "toolResult", content: [{ type: "text", text: "ok" }] }], 100_000).text;
 		expect(log).toContain("export const z = 26;");
 		expect(log).not.toContain("omitted");
 	});
@@ -202,14 +222,37 @@ describe("the review", () => {
 			return run;
 		};
 		// What was done stays visible: every call is still listed, the newest result is whole, an old one says what it lost.
-		const shortened = evidenceLog(calling(3, 1000), 2000);
+		const shortened = evidenceLog(calling(3, 1000), 2000).text;
 		expect(shortened).toMatch(/^bash \{"n":0\}\n→ x{225} \[…700 chars omitted…\] x{75}\n\nbash \{"n":1\}/);
 		expect(shortened).toMatch(/bash \{"n":2\}\n→ x{1000}$/);
 
-		const dropped = evidenceLog(calling(6, 100), 300);
+		const dropped = evidenceLog(calling(6, 100), 300).text;
 		expect(dropped).toMatch(/^\[the first 4 of 6 calls are not shown\]\n\nbash \{"n":4\}/);
 		expect(dropped).toContain('bash {"n":5}');
-		expect(evidenceLog([{ role: "assistant", content: [{ type: "text", text: "done" }] }], 1000)).toBe("(the agent ran no tool in this run)");
+		expect(evidenceLog([{ role: "assistant", content: [{ type: "text", text: "done" }] }], 1000)).toEqual({ text: "(the agent ran no tool in this run)", images: [] });
+	});
+
+	it("shows the newest images that fit, each under the label its call carries in the log", () => {
+		const looking = (...sizes: number[]) =>
+			sizes.flatMap((size, index): LooseMessage[] => [
+				{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: `shot-${index}.png` } }] },
+				{ role: "toolResult", content: [{ type: "text", text: "Read image file" }, { type: "image", data: "x".repeat(size), mimeType: "image/png" }] },
+			]);
+		const all = evidenceLog(looking(10, 10, 10), 10_000, 100);
+		expect(all.images.map((image) => image.label)).toEqual(["image 1", "image 2", "image 3"]);
+		expect(all.text).toContain('read {"path":"shot-2.png"}\n→ Read image file [image 3]');
+
+		// The oldest go first, and the log says which call's image is missing.
+		const tight = evidenceLog(looking(10, 10, 10), 10_000, 25);
+		expect(tight.images.map((image) => image.label)).toEqual(["image 1", "image 2"]);
+		expect(tight.text).toContain('read {"path":"shot-0.png"}\n→ Read image file [an image, not shown]');
+		expect(tight.text).toContain('read {"path":"shot-1.png"}\n→ Read image file [image 1]');
+		expect(tight.images[1]?.picture).toEqual({ data: "x".repeat(10), mimeType: "image/png" });
+
+		// An image goes with its call: when the call is dropped from the log, so is the image.
+		const dropped = evidenceLog(looking(10, 10, 10), 60, 100);
+		expect(dropped.text).toMatch(/^\[the first 2 of 3 calls are not shown\]/);
+		expect(dropped.images.map((image) => image.label)).toEqual(["image 3"]);
 	});
 
 	it("gives the reviewer the user's words, the criteria, the earlier gaps, the answer and the log", () => {

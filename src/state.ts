@@ -20,6 +20,19 @@ export interface LooseMessage {
 /** What the model planned for a request before working on it. Stored with the intent analysis. */
 export interface IntentDetails {
 	review?: boolean;
+	/** The open points that the analysis leaves to the user. */
+	ask?: string[];
+}
+
+/** An image as pi carries it in a message. */
+export interface Picture {
+	data: string;
+	mimeType: string;
+}
+
+export function picturesOf(content: unknown): Picture[] {
+	if (!Array.isArray(content)) return [];
+	return content.filter((part) => part?.type === "image" && typeof part.data === "string").map((part) => ({ data: part.data, mimeType: String(part.mimeType) }));
 }
 
 /**
@@ -75,6 +88,10 @@ export interface RunState {
 	criteria: string;
 	/** Whether the model planned a review when it read the request. Undefined: it made no plan. */
 	reviewPlanned: boolean | undefined;
+	/** The open points that analysis leaves to the user. */
+	askPoints: readonly string[];
+	/** The images the user sent with the run's messages. */
+	requestPictures: readonly Picture[];
 	/** The messages of the whole run. */
 	run: readonly LooseMessage[];
 	/** What the agent last said before the run: what a short request ("do it") points at. */
@@ -147,6 +164,7 @@ export function deriveRun(messages: readonly LooseMessage[]): RunState {
 			.find((message) => message.role === "assistant" && textOf(message.content).trim())?.content,
 	).trim();
 	const intent = [...whole].reverse().find(isIntent);
+	const plan = intent?.details as IntentDetails | undefined;
 	return {
 		phase,
 		step,
@@ -157,7 +175,12 @@ export function deriveRun(messages: readonly LooseMessage[]): RunState {
 		finalAnswer: plainFinal ? textOf(lastAssistant?.content).trim() : "",
 		analysed: run.some(isIntent),
 		criteria: textOf(intent?.content).trim(),
-		reviewPlanned: (intent?.details as IntentDetails | undefined)?.review,
+		reviewPlanned: plan?.review,
+		askPoints: Array.isArray(plan?.ask) ? plan.ask : [],
+		requestPictures: messages
+			.slice(Math.max(origin, 0))
+			.filter((message) => message.role === "user")
+			.flatMap((message) => picturesOf(message.content)),
 		run: whole,
 		replyBefore,
 	};
