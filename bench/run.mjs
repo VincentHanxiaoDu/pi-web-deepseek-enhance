@@ -105,12 +105,16 @@ function runPi(box, work, agent, sessionDir, arm, prompts, logFile) {
 
 /** What the session file says about how the model worked. */
 function sessionMetrics(sessionDir) {
-	const metrics = { steps: 0, calls: 0, failed: 0, reasoning: 0, silent: 0, output: 0, audits: 0, answer: "" };
+	const metrics = { steps: 0, calls: 0, failed: 0, reasoning: 0, silent: 0, output: 0, reviews: 0, verdicts: [], plan: "", answer: "" };
 	for (const file of readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl"))) {
 		for (const line of readFileSync(join(sessionDir, file), "utf8").split("\n")) {
 			if (!line) continue;
 			const entry = JSON.parse(line);
-			if (entry.type === "custom_message" && entry.customType === "deepseek-enhance-audit") metrics.audits++;
+			if (entry.type === "custom_message" && entry.customType === "deepseek-enhance-review") {
+				metrics.reviews++;
+				metrics.verdicts.push(`${entry.details?.verdict}:${entry.details?.gaps?.length ?? 0}`);
+			}
+			if (entry.type === "custom_message" && entry.customType === "deepseek-enhance-intent") metrics.plan = String(entry.details?.review ?? "none");
 			const message = entry.type === "message" ? entry.message : undefined;
 			if (message?.role === "toolResult" && message.isError) metrics.failed++;
 			if (message?.role !== "assistant") continue;
@@ -167,14 +171,14 @@ await Promise.all(Array.from({ length: jobs }, worker));
 writeFileSync(join(out, "results.json"), JSON.stringify(results, null, 1));
 
 const mean = (rows, key) => (rows.reduce((total, row) => total + row[key], 0) / rows.length).toFixed(1);
-console.log("\ntask           arm   pass   steps  calls  failed  silent%  reasoning  seconds  audits");
+console.log("\ntask           arm   pass   steps  calls  failed  silent%  reasoning  seconds  reviews");
 for (const task of [...new Set(results.map((row) => row.task))]) {
 	for (const arm of Object.keys(arms)) {
 		const rows = results.filter((row) => row.task === task && row.arm === arm);
 		if (rows.length === 0) continue;
 		const silent = ((100 * rows.reduce((t, r) => t + r.silent, 0)) / Math.max(1, rows.reduce((t, r) => t + r.steps, 0))).toFixed(0);
 		console.log(
-			`${task.padEnd(14)} ${arm.padEnd(5)} ${rows.filter((row) => row.pass).length}/${rows.length}    ${mean(rows, "steps").padStart(5)}  ${mean(rows, "calls").padStart(5)}  ${mean(rows, "failed").padStart(6)}  ${silent.padStart(6)}%  ${mean(rows, "reasoning").padStart(9)}  ${mean(rows, "seconds").padStart(7)}  ${mean(rows, "audits").padStart(6)}`,
+			`${task.padEnd(14)} ${arm.padEnd(5)} ${rows.filter((row) => row.pass).length}/${rows.length}    ${mean(rows, "steps").padStart(5)}  ${mean(rows, "calls").padStart(5)}  ${mean(rows, "failed").padStart(6)}  ${silent.padStart(6)}%  ${mean(rows, "reasoning").padStart(9)}  ${mean(rows, "seconds").padStart(7)}  ${mean(rows, "reviews").padStart(7)}`,
 		);
 	}
 }

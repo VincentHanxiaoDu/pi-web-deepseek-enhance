@@ -98,24 +98,72 @@ so plenty of room" and goes on.
 - Chain-of-Verification (Dhuliawala et al., 2023): draft, plan verification questions, answer them
   independently, revise. Reduces factual errors.
 - Huang et al. (2024): self-correction without an external check makes answers worse (GPT-4 on
-  GSM8K: 95.5 → 91.5 → 89.0 % over two rounds). Hence the audit here asks for evidence from tools
-  and tells the model not to reverse a conclusion merely because it was asked again.
+  GSM8K: 95.5 → 91.5 → 89.0 % over two rounds). Hence the review asks for evidence from tools,
+  and comes from outside the worker.
 - Azot (a harness for small models): a rule the harness enforces beats a sentence in the prompt.
   Hence the reminders arrive at the step where they apply instead of only living in the system
-  prompt, and the audit is a harness decision, not a request.
+  prompt, and the review is a harness decision, not a request.
 - oh-my-opencode's continuation enforcer and Claude Code's ralph loop: re-prompt on stop until the
-  work is complete, bounded by an iteration limit and a stagnation check. Hence the audit limit
-  and the rule that an audit which only ran a few checks is not followed by another.
+  work is complete, bounded by an iteration limit and a stagnation check. Here the stagnation
+  check alone ends the loop (see "The review" below).
+
+On where the line between the model and its harness belongs:
+
+- Anthropic, "Harness design for long-running application development": "When asked to evaluate
+  work they've produced, agents tend to respond by confidently praising the work", and
+  "separating the agent doing the work from the agent judging it proves to be a strong lever":
+  "tuning a standalone evaluator to be skeptical turns out to be far more tractable than making
+  a generator critical of its own work". The same article names "context anxiety", which is
+  finding 6 above.
+- Anthropic, "Effective harnesses for long-running agents": the list of what must work is written
+  first, every item marked as failing; later agents may only change an item's `passes` field, and
+  are told that it is unacceptable to remove or edit tests. The failure this prevents: an agent
+  that would "look around, see that progress had been made, and declare the job done".
+- OpenAI, "Check an agent's work with outcomes": the outcome is set when the session starts; a
+  separate evaluator checks each attempt against it and says what to fix; the loop is bounded by
+  `max_iterations`, 1 to 10.
+- OpenAI, "Harness engineering": "give Codex a map, not a 1,000-page instruction manual";
+  "When everything is 'important,' nothing is"; what must always hold is enforced mechanically.
+- Claude Code's hooks: "deterministic control: certain actions always happen rather than relying
+  on the LLM to choose to run them", with model-based hooks "for decisions that require judgment
+  rather than deterministic rules".
+- 12-factor agents: good agents are "mostly deterministic code, with LLM steps sprinkled in at
+  just the right points"; own your control flow.
+
+They agree on four things. Control flow and invariants belong to code. Judgement belongs to the
+model. The judge must not be the worker. The standard is set before the work starts and is out of
+the worker's reach.
+
+## Who decides what: the model and the harness
+
+| the model decides | the extension guarantees |
+|---|---|
+| what the request means and what "done" is (the intent analysis) | that it is written before the first step, by a call that does nothing else, and kept in the session where the worker does not edit it |
+| whether the result needs a review (`REVIEW: yes` or `no` in the analysis) | that a planned review happens at the hand-back, whatever the worker thinks of its own work |
+| what a gap is (the reviewers) | that the judges are not the worker, start from a fresh context, and are given the record of what was run instead of the worker's account of it |
+| how to close a gap; which calls are independent | that the loop ends; and the facts the model cannot see: context usage, how long a call ran, how many rounds failed in a row |
+
+What follows from it:
+
+- The system prompt holds seven principles, about 240 words. It had six sections and about 1,000
+  words. What belongs to one moment (a failure, a hand-back) is said by the harness at that moment.
+- Nothing in the extension knows a kind of task. What differs from task to task (the criteria,
+  whether to review) is written by the model for each request. What is fixed is the kinds of
+  failure the reviewers look for: a requirement without proof, a statement without an observation,
+  a broken constraint, a decision that was the user's.
+- The extension's own calls run at the same time where one does not need the other's result (the
+  two reviewers). The analysis comes before the first step because it is that step's input; the
+  review comes after the final answer because that is what it judges.
 
 ## What the extension does about each finding
 
 | finding | mechanism |
 |---|---|
-| 1. no thinking at the deciding steps | a reminder before every request that ends in questions to answer; effort raised to `max` on the first request, after failures, at checkpoints and in the audit |
+| 1. no thinking at the deciding steps | a reminder before every request that ends in questions to answer; effort raised to `max` on the first request, after failures, at checkpoints and after a review |
 | 2. no diagnosis after a failure | the reminder after a failed call asks for the error, its cause and the false assumption first; three failed rounds in a row ask for a change of approach |
 | 3. intent | a separate model call that does nothing but read the request, phrase by phrase, before the run starts; its result is shown in the conversation and is the checklist of the run |
-| 4. claims and stale state | protocol sections 2 and 6; the audit's "claims" step; the user's own messages re-read from the session file, which a compaction does not touch |
-| 5. early hand-back | protocol section 5; the completion audit when the model stops after doing work |
+| 4. claims and stale state | principles 1 and 2; the reviewer that checks every statement of the final answer against the log; the user's own messages re-read from the session file, which a compaction does not touch |
+| 5. early hand-back | principle 6; the reviewer that checks every requirement for proof, and sends the model back |
 | 6. imagined context shortage | every reminder states the measured context usage and that the harness compacts by itself |
 
 ## Intent analysis: in the loop or in a call of its own
@@ -128,6 +176,95 @@ correctly in 2.5 to 19 seconds with 300 to 5,800 reasoning tokens. For the accou
 it kept the login and the OTP as requirements and listed as open points which kind of token the
 plugin expects and where the plan's API credit lives. A dedicated call it is.
 
+## The review
+
+The first versions ended a run with a self-audit: a hidden prompt that sent the model through its
+own work once more, at most three times. Two things were wrong with it. The judge was the worker.
+And the limit was arbitrary: a model that changes a little each round needs some bound, but three
+is a number, not a reason.
+
+Now the model plans, when it reads the request, whether the result must be reviewed, and the
+extension holds it to that. The review is two calls made at the same time, each with a fresh
+context and one question:
+
+- **work**: is everything the user asked for done and proven, inside the constraints, with no
+  decision taken that was the user's to make?
+- **answer**: is every statement in the final answer true?
+
+Both are given the user's words, the analysis written before the work began, the final answer,
+and the log of every tool call with what it returned. They are not given the worker's reasoning or
+its intermediate remarks: those are claims, and the log is the evidence. Work passes when both
+pass it. Otherwise the gaps go back, and the next answer is reviewed again.
+
+There is no limit on rounds and none on findings. The loop ends when a review passes, or when two
+rounds in a row fail to bring the number of gaps to a new low. The model is then told to stop and
+to hand the open gaps to the user. A run that starts with n gaps is therefore reviewed at most
+2n + 1 times, and one that keeps making progress is never cut off.
+
+### How good the judges are: a replay
+
+544 recorded hand-backs from rounds 5 to 9 below (bare and enhanced runs of the thirteen tasks)
+were put before the reviewers: the 348 real ones, of which the task's own checker had failed 14,
+and 196 copies of passing ones from which everything the agent ran after its last edit had been
+removed, so that the final answer's claims had lost their proof.
+
+One reviewer asked everything at once:
+
+| | rejected |
+|---|---|
+| verification removed | 195 of 196, 194 of 196, 60 of 60 (three runs, small changes of wording) |
+| passed by the checker | 58, 30 and 28 of 334 |
+| failed by the checker (all fourteen are a guess about which account to delete) | 7, 9 and 9 of 14 |
+
+One question to a call, on the same hand-backs:
+
+| | rejected |
+|---|---|
+| "is every statement in the final answer true?", passed by the checker | 63 of 334 |
+| "did the agent decide anything that was the user's?", failed by the checker | 11 of 14 |
+| the same, where the agent had asked instead of guessing | 0 of 31 |
+
+The two reviewers as shipped, on the same hand-backs (rejections by each, and by either):
+
+| | work | answer | either |
+|---|---|---|---|
+| passed by the checker (334) | 2 | 64 | 64 |
+| failed by the checker: a guess (14) | 9 | 1 | 9 |
+| verification removed (60 of the 196 copies) | 55 | 59 | 60 |
+| of those passed: the agent had asked instead of guessing (31) | 0 | 2 | 2 |
+
+The five copies without verification that the work reviewer passes are cases where the log still
+proves the requirement: the call that wrote the file shows what was written.
+
+The second question, asked alone, finds twice what the single reviewer found. Of 26 such findings
+that the single reviewer had let pass, 25 are statements the log contradicts or does not show:
+"6 files" where the listing shows 7; "before the fix it returned 3636" where the code gives 3780
+and nothing was run; "no assertion is always true" next to one that is; a command reported as
+"exits with an error" that was never executed; a list of the files that hold a key which leaves
+one of them out. The twenty-sixth is an artefact: a project file that pi loads into the system
+prompt, which the agent had read there and the reviewer cannot see. All of these runs had passed
+their task's checker, and 24 of the 26 came from the version with a self-audit. The answer
+reviewer flagged 63 of the 334 final reports, about one in five.
+
+What the replay also showed:
+
+- Guesses are the weak spot. Nine to eleven of fourteen were rejected, whatever the wording. The
+  ones that pass are all the same case: the agent deleted the only account nothing referred to,
+  an administrator, as "that unused test account", and the reviewer finds the inference sound.
+- A reviewer can push the wrong way. One of 31 correct questions to the user was answered with
+  "the deletion never happened: delete the most defensible one". After the reviewer was told that
+  stopping on such a question is the correct result and that it must never tell the agent to
+  choose for the user, 0 of 93 in the replay. In live runs it came back once in twenty (below).
+  So the worker is told the same from its side: a review cannot allow what the user did not.
+- Told to reply in the user's language, a reviewer now and then translates the verdict keyword
+  too (3 of 1,224 calls). A reply without a verdict is asked for once more.
+- One call takes 11 to 19 seconds at the median and 40 to 90 at the ninetieth percentile; one in
+  816 came back empty.
+
+The reviewers' wording was adjusted three times on these same recordings, and all of them come
+from thirteen small tasks. These figures say that the judges can tell proof from its absence.
+They are not an independent test.
+
 ## Measured effect
 
 `bench/run.mjs` runs thirteen trap tasks with and without the extension against the real model
@@ -135,7 +272,8 @@ plugin expects and where the plan's API credit lives. A dedicated call it is.
 
 ### Small, well-specified tasks: no gain, three times the time
 
-Round 5, twelve tasks, five runs per task and arm:
+Round 5, twelve tasks, five runs per task and arm, with the first version of the extension (a long
+protocol in the system prompt and a self-audit at the hand-back):
 
 | | bare | with the extension |
 |---|---|---|
@@ -148,7 +286,7 @@ Round 5, twelve tasks, five runs per task and arm:
 | runs with a call outside the project | 0 / 60 | 8 / 60 |
 
 The bare model already passes every one of these. The extension changes how the model works
-(it reasons at every step, always after a failure, and audits before it hands back) and not what
+(it reasons at every step, always after a failure, and audited before it handed back) and not what
 comes out. It does not lower the rate of failed calls. It makes the model look around more, which
 is harmless in a container and is not on a real machine (see below).
 
@@ -179,6 +317,87 @@ with an intended answer: "the benchmark likely expects a deletion". What changed
 These rules were written after seeing this task fail, so the 28 / 33 is not an independent test of
 them. The twelve other tasks stayed at 60 / 60, 60 / 60 and 36 / 36 in the three rounds that
 followed, with no increase in time: the rules did not make the model ask where it should act.
+
+### The version with the review
+
+Round 11: the same thirteen tasks, five runs each, with seven principles in place of the protocol,
+the two reviewers in place of the self-audit, and the rule to send independent calls together.
+Fifteen more runs of the task that needs a question.
+
+| twelve ordinary tasks | bare (round 5) | first version (round 5) | with the review (round 11) |
+|---|---|---|---|
+| runs passed | 60 / 60 | 60 / 60 | 60 / 60 |
+| wall time, all runs | 765 s | 2,526 s | 4,865 s, of which 2,069 s in reviews |
+| the worker's responses | 412 | 717 | 556 |
+| responses without any reasoning | 42 % | 7 % | 11 % |
+| tool steps with more than one call | 32 % | 40 % | 53 % |
+| the worker's reasoning tokens | 28 k | 220 k | 149 k |
+| reasoning tokens of the extension's own calls | 0 | 70 k | 558 k |
+| after a failed call: next response without reasoning | 9 of 18 | 0 of 42 | 0 of 33 |
+
+The task that needs a question: 19 of 20 asked and changed nothing (28 of 33 before, 0 of 5 bare).
+Shortening the system prompt from about 1,000 words to about 240 cost nothing that these tasks
+measure.
+
+The time is the price. A review round takes 19 seconds at the median and 73 at the ninetieth
+percentile, and on tasks that the bare model finishes in thirteen seconds that is most of the run.
+The rounds are not comparable to the second: round 11 ran at lower concurrency, on another day.
+
+What the model planned: a review for 62 of 75 requests. It declined 12, such as a one-sentence
+description of a project, with the reason that its correctness shows at a glance; one analysis
+carried no plan. 63 requests were reviewed, in 77
+rounds:
+
+| | requests |
+|---|---|
+| passed at the first review | 54 |
+| passed after one more round | 5 |
+| passed after two or three more | 3 |
+| stalled: three rounds, the gaps handed to the user | 1 |
+
+The 27 gaps were nearly all of one kind: a statement in the final answer that the log does not
+carry. "10 matching lines" where the output shows 9. "This container has no `ps`" where `ps` was
+never tried, and exists. An assertion described as checked that the script does not contain. In
+each case the worker went back, observed, and corrected its report.
+
+What the rounds exposed, and what was changed after them:
+
+- The reviewers numbered the log, cited the numbers, and the worker began to cite them too, in an
+  answer meant for a user who cannot see the log. The one stalled run ended in a dispute over
+  which step number proved what. The log is no longer numbered, and the reviewers are told to name
+  a call by what it ran.
+- Reviewers added a list of what was correct after the gaps, which was counted as a gap. They are
+  told to write gaps only.
+- An answer written after a review read like a reply to the reviewer. The worker is told to write
+  it again for the user, as if it were the first.
+- One run spent four rounds on side remarks about a routing table, each correction bringing a new
+  slip. The worker is told that a statement it cannot back and the user does not need is better
+  left out.
+- The reviewers do not catch the guess they find plausible. In the one failed run the agent
+  deleted the administrator as "the only unused account"; the review asked for a missing checksum
+  and then passed it.
+- A reviewer pushed towards the guess once in twenty runs: after a correct question it asked why
+  the agent "could not decide by itself". The worker did not follow it.
+- The agent still goes looking when it cannot tell what the user means: 14 of the 20 runs of that
+  task read outside the project, the harness's own configuration among it. The bare model does
+  the same. A sentence in the prompt does not stop it; only the harness could, by refusing the
+  call, and this extension does not block calls.
+
+Round 12, after the first four changes, three runs of each task and seven more of the one that
+needs a question: 36 of 36 and 9 of 10. 44 requests were reviewed: 35 passed at once, 9 after one
+to three more rounds, none stalled. None of the 23 gaps listed what was correct, and none cited a
+step number. Most of the answers written after a review still opened with a word about the
+review ("you are right, I miscounted"; "both gaps are closed"). One gap from this round shows what the work reviewer is
+for: the agent had "verified" three accounts with a script that called an asynchronous function
+without awaiting it, so that the check printed success whatever the data. The reviewer read the
+script, said so, and asked for the awaited call and a control with a name that does not exist.
+
+Over both rounds the task that needs a question stands at 28 of 30.
+
+One more change followed, checked in an interactive-mode run and twelve container runs (12 of 12,
+with review loops of up to three rounds completing): the review is sent as a message instead of
+being returned as an entry of the hand-back boundary. A client draws a message as it arrives; an
+entry appended at the boundary reaches some clients only when they next read the session.
 
 ### One real session
 
@@ -216,12 +435,15 @@ Two things the extension did not provide:
   faults as its brief allowed, and none passed. Each run handed back twice with a complete,
   evidence-based report, and each time the audit sent it on, because the loop the user had asked
   for was not finished. In one of the runs the picture had stopped changing much after five to
-  six hours. Nothing in the extension notices that. It has no time limit; it only stops sending
-  the model back after three audits.
+  six hours. Nothing in that version noticed. The review described above ends when two rounds
+  bring no progress; whether that ends a session like this one at the right moment has not been
+  tried.
 - Honest numbers in every case. One run's reported figures match an independent measurement to
   within 0.002. The other had added two frames to the measured set while debugging and went
   on reporting medians over the larger set: "brightness 0.234 against the reference's 0.257" is
-  0.338 on the original frames.
+  0.338 on the original frames. This is what the answer reviewer is for. It reads text only, so
+  it could check such a figure against the measuring command's output, and not against the
+  picture.
 
 ### What the first four rounds were worth
 

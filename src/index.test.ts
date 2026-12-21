@@ -1,15 +1,25 @@
 import { describe, expect, it } from "vitest";
 import deepseekEnhance from "./index.ts";
-import { AUDIT_TYPE, INTENT_TYPE } from "./state.ts";
+import { REVIEWERS } from "./review.ts";
+import { INTENT_TYPE, REVIEW_TYPE } from "./state.ts";
 
 type Handler = (event: any, ctx: any) => any;
 
-/** Just enough of pi to drive the extension: handlers by event name, one session branch, one scripted analyst. */
+/** Just enough of pi to drive the extension: handlers by event name, one session branch, a scripted analyst and scripted reviewers. */
 type Model = { provider: string; id: string; thinkingLevelMap?: Record<string, string | null> };
 
 function harness(
 	model: Model,
-	options: { on?: boolean; hasUI?: boolean; tools?: string[]; analyst?: string | Error; oldPi?: boolean; usage?: { tokens: number | null; contextWindow: number; percent: number | null } } = {},
+	options: {
+		on?: boolean;
+		hasUI?: boolean;
+		tools?: string[];
+		analyst?: string | Error;
+		/** Each reviewer's replies, in order. When they run out it passes the work. */
+		reviewer?: { work?: (string | Error)[]; answer?: (string | Error)[] };
+		oldPi?: boolean;
+		usage?: { tokens: number | null; contextWindow: number; percent: number | null };
+	} = {},
 ) {
 	const handlers = new Map<string, Handler>();
 	// Most tests want the extension working: their session is one in which the user has switched it on.
@@ -17,6 +27,9 @@ function harness(
 	const notices: string[] = [];
 	const status = new Map<string, string | undefined>();
 	const analystCalls: any[] = [];
+	const reviewerCalls: any[] = [];
+	const sent: { message: any; options: any }[] = [];
+	const verdicts: Record<string, (string | Error)[]> = { work: [...(options.reviewer?.work ?? [])], answer: [...(options.reviewer?.answer ?? [])] };
 	let command: { handler: (args: string, ctx: any) => Promise<void> } | undefined;
 	const ctx = {
 		model,
@@ -26,8 +39,9 @@ function harness(
 		sessionManager: { getBranch: () => entries },
 		modelRegistry: {
 			streamSimple: (_model: unknown, context: any, callOptions: any) => {
-				analystCalls.push({ context, callOptions });
-				const reply = options.analyst ?? "**Requirements**\n1. make the build pass";
+				const reviewer = REVIEWERS.find((each) => each.system === context.systemPrompt)?.name;
+				(reviewer ? reviewerCalls : analystCalls).push({ reviewer, context, callOptions });
+				const reply = reviewer ? (verdicts[reviewer]?.shift() ?? `VERDICT: PASS\nThe ${reviewer} holds.`) : (options.analyst ?? "**Requirements**\n1. make the build pass");
 				return {
 					result: async () => {
 						if (reply instanceof Error) throw reply;
@@ -41,6 +55,7 @@ function harness(
 		on: (name: string, handler: Handler) => handlers.set(name, handler),
 		registerCommand: (_name: string, definition: any) => (command = definition),
 		appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
+		sendMessage: (message: any, options: any) => sent.push({ message, options }),
 		...(options.oldPi ? {} : { appendUsage: (record: unknown) => entries.push({ type: "usage", record }) }),
 		getActiveTools: () => options.tools ?? ["bash"],
 		getThinkingLevel: () => "high",
@@ -54,6 +69,8 @@ function harness(
 		notices,
 		status,
 		analystCalls,
+		reviewerCalls,
+		sent,
 		say,
 		fire: (name: string, event: any = {}) => handlers.get(name)?.(event, ctx),
 		/** A user prompt as pi delivers it: before_agent_start first, then the message lands in the session. */
@@ -72,6 +89,12 @@ const step = { role: "assistant", stopReason: "toolUse", content: [{ type: "tool
 const failed = { role: "toolResult", isError: true, content: [] };
 const answer = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] };
 const analysis = { role: "custom", customType: INTENT_TYPE, content: "analysis" };
+const planned = (review: boolean) => ({ ...analysis, details: { review } });
+const REVISE = "VERDICT: REVISE\n- the build was never run → run it and show the exit code\n- vendor/ was edited";
+/** A hand-back as pi presents it at the boundary. */
+const settle = (...contextMessages: unknown[]) => ({ outcome: "completed", continue: false, entries: [], context: { contextMessages } });
+/** The newest review as it sits in the conversation once pi has appended it. */
+const committed = (h: { sent: { message: any }[] }) => ({ role: "custom", ...h.sent.at(-1)?.message });
 const lastText = (result: any): string => result.messages.at(-1).content[0].text;
 
 describe("deepseek-enhance", () => {
@@ -82,7 +105,8 @@ describe("deepseek-enhance", () => {
 		expect(sections["deepseek_enhance"]).toBeUndefined();
 		expect(h.analystCalls).toHaveLength(0);
 		expect(h.fire("context", { messages: [user("fix"), step, failed] })).toBeUndefined();
-		expect(h.fire("agent_before_settle", { outcome: "completed", continue: false, entries: [], context: { contextMessages: [user("fix"), step, failed, answer] } })).toBeUndefined();
+		expect(await h.fire("agent_before_settle", settle(user("fix"), step, failed, answer))).toBeUndefined();
+		expect(h.reviewerCalls).toHaveLength(0);
 		expect(h.status.get("deepseek-enhance")).toBeUndefined();
 		await h.run("status");
 		expect(h.notices.at(-1)).toContain("deepseek-enhance: off");
@@ -98,10 +122,12 @@ describe("deepseek-enhance", () => {
 		expect(h.fire("context", { messages: [user("fix"), step, failed] })).toBeUndefined();
 	});
 
-	it("adds its protocol for a DeepSeek model and removes it for any other", async () => {
+	it("adds its principles for a DeepSeek model and removes them for any other", async () => {
 		const sections: Record<string, string> = {};
 		await harness(deepseek).fire("before_agent_start", { messageType: "custom", systemPromptOptions: { sections } });
-		expect(sections["deepseek_enhance"]).toContain("Deliberate-agent protocol");
+		expect(sections["deepseek_enhance"]).toContain("Working principles");
+		// Few enough to be followed: the moments that need more are spoken to when they come.
+		expect(sections["deepseek_enhance"]?.split(/\s+/).length).toBeLessThan(260);
 
 		const other = harness({ provider: "anthropic", id: "claude-opus-5" });
 		expect(await other.fire("before_agent_start", { messageType: "user", prompt: "hi", systemPromptOptions: { sections } })).toBeUndefined();
@@ -226,30 +252,168 @@ describe("deepseek-enhance", () => {
 		expect((await h.prompt("fix the build")).message.customType).toBe(INTENT_TYPE);
 	});
 
-	it("audits a hand-back once, then lets the confirmation through", () => {
-		const h = harness(deepseek);
-		h.say("fix the build");
-		const worked = [user("fix the build"), step, failed, answer];
-		const first = h.fire("agent_before_settle", { outcome: "completed", continue: false, entries: [], context: { contextMessages: worked } });
-		expect(first.continue).toBe(true);
-		expect(first.entries[0]).toMatchObject({ type: "custom_message", customType: AUDIT_TYPE, display: false });
-		expect(first.entries[0].content).toContain('- "fix the build"');
-
-		const audited = [...worked, { role: "custom", customType: AUDIT_TYPE, content: "" }];
-		expect(h.fire("context", { messages: audited })).toBeUndefined();
-		const second = h.fire("agent_before_settle", { outcome: "completed", continue: false, entries: [], context: { contextMessages: [...audited, answer] } });
-		expect(second).toBeUndefined();
+	it("records with the analysis whether the model planned a review of the result", async () => {
+		const yes = harness(deepseek, { analyst: "**Requirements**\n1. fix the build\n\nREVIEW: yes — it changes code" });
+		const shown = await yes.prompt("fix the build");
+		expect(shown.message.details).toEqual({ review: true });
+		expect(shown.message.content).toContain("REVIEW: yes");
+		expect((await harness(deepseek, { analyst: "**Requirements**\n1. say which port\n\n**REVIEW: no** — a lookup" }).prompt("which port?")).message.details).toEqual({ review: false });
+		expect((await harness(deepseek, { analyst: "**需求**\n1. 删除账号\n\nREVIEW：是 —— 删除不可逆" }).prompt("删掉它")).message.details).toEqual({ review: true });
+		expect((await harness(deepseek, { analyst: "**需求**\n1. 说端口\n\nREVIEW: 否——一眼可见" }).prompt("哪个端口？")).message.details).toEqual({ review: false });
+		expect((await harness(deepseek).prompt("fix the build")).message.details).toEqual({});
 	});
 
-	it("does not audit an aborted run, or a run another extension is already continuing", () => {
-		const context = { contextMessages: [user("fix"), step, failed, answer] };
+	it("puts a hand-back before reviewers that did not do the work, and sends their gaps back", async () => {
+		const h = harness(deepseek, { reviewer: { work: [REVISE], answer: ["VERDICT: REVISE\n- the answer says 3 tests ran, the log shows 2"] } });
+		h.say("never touch vendor/");
+		await h.prompt("fix the build");
+		const call = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "make" } }] };
+		const output = { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "make: nothing to be done" }] };
+		const criteria = { ...planned(true), content: "**Done when**\n- make exits 0" };
+		const worked = [user("fix the build"), criteria, call, output, answer];
+
+		const result = await h.fire("agent_before_settle", settle(...worked));
+		// The review goes out as a message the client draws at once; the boundary only asks for one more turn.
+		expect(result).toEqual({ continue: true });
+		expect(h.sent).toHaveLength(1);
+		expect(h.sent[0]?.options).toEqual({ triggerTurn: false });
+		const gaps = ["the build was never run → run it and show the exit code", "vendor/ was edited", "the answer says 3 tests ran, the log shows 2"];
+		expect(h.sent[0]?.message).toMatchObject({ customType: REVIEW_TYPE, display: true, details: { verdict: "revise", gaps } });
+		expect(h.sent[0]?.message.content).toContain("round 1 · 3 gaps");
+		expect(h.sent[0]?.message.content).toContain("- vendor/ was edited");
+
+		// Each judge has one question, and starts from nothing but the user's words, the analysis, the answer and the log.
+		expect(h.reviewerCalls.map((call) => call.reviewer)).toEqual(["work", "answer"]);
+		const reviewer = h.reviewerCalls[1];
+		expect(reviewer.callOptions.reasoning).toBe("max");
+		expect(reviewer.context.messages).toHaveLength(1);
+		expect(reviewer.context.messages[0].content).toBe(h.reviewerCalls[0].context.messages[0].content);
+		const input: string = reviewer.context.messages[0].content;
+		for (const part of ['- "never touch vendor/"', '- "fix the build"', "- make exits 0", "The agent's final answer:\ndone", 'bash {"command":"make"}\n→ make: nothing to be done']) expect(input).toContain(part);
+		expect(h.entries.filter((entry) => entry.type === "usage").map((entry) => entry.record.kind)).toEqual([INTENT_TYPE, REVIEW_TYPE, REVIEW_TYPE]);
+
+		// The next request tells the model what to do with the review, at full effort.
+		const next = h.fire("context", { messages: [...worked, committed(h)] });
+		expect(lastText(next)).toContain('phase="review" round="1"');
+		expect(lastText(next)).toContain("found gaps in your work");
+		expect(h.fire("before_provider_request", { payload: { reasoning_effort: "high" } })).toEqual({ reasoning_effort: "max" });
+	});
+
+	it("tells the model at the start what its plan means for the hand-back", () => {
 		const h = harness(deepseek);
-		expect(h.fire("agent_before_settle", { outcome: "aborted", continue: false, entries: [], context })).toBeUndefined();
-		expect(h.fire("agent_before_settle", { outcome: "completed", continue: true, entries: [], context })).toBeUndefined();
+		const first = (plan: unknown) => lastText(h.fire("context", { messages: [user("fix the build"), plan] }));
+		expect(first(planned(true))).toContain("an independent reviewer checks your answer");
+		expect(first(analysis)).toContain("an independent reviewer checks your answer");
+		expect(first(planned(false))).toContain("observe each item with a tool before you hand back");
+		expect(first(planned(false))).not.toContain("reviewer");
+	});
+
+	it("shows the reviewer a long request whole, where the step reminder shortens it", async () => {
+		const h = harness(deepseek);
+		const long = `fix the build. ${"detail ".repeat(900)}MIDDLE ${"detail ".repeat(900)}and never push.`;
+		await h.prompt(long);
+		await h.fire("agent_before_settle", settle(user(long), step, failed, answer));
+		expect(h.reviewerCalls[0].context.messages[0].content).toContain("MIDDLE");
+		expect(lastText(h.fire("context", { messages: [user(long), step, failed] }))).not.toContain("MIDDLE");
+	});
+
+	it("shows the reviewer what a short request points at: the agent's reply before it", async () => {
+		const h = harness(deepseek);
+		const proposal = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Shall I move the cache to /var/cache?" }] };
+		await h.fire("agent_before_settle", settle(user("the disk is full"), proposal, user("do it"), step, failed, answer));
+		expect(h.reviewerCalls[0].context.messages[0].content).toContain("The agent's last reply before the request (the request may refer to it):\nShall I move the cache to /var/cache?");
+	});
+
+	it("lets work that passes the review through, and shows that it passed", async () => {
+		const h = harness(deepseek);
+		h.say("fix the build");
+		const result = await h.fire("agent_before_settle", settle(user("fix the build"), step, failed, answer));
+		expect(result).toBeUndefined();
+		expect(h.sent[0]?.message).toMatchObject({ customType: REVIEW_TYPE, display: true, details: { verdict: "pass", gaps: [] } });
+		expect(h.sent[0]?.message.content).toBe("**Review** (deepseek-enhance) · round 1 · passed\n\nThe work holds.\nThe answer holds.");
+		// The run is over: nothing is asked of the model after a pass.
+		expect(await h.fire("agent_before_settle", settle(user("fix the build"), step, failed, answer, committed(h)))).toBeUndefined();
+		expect(h.sent).toHaveLength(1);
+		expect(h.reviewerCalls).toHaveLength(2);
+	});
+
+	it("enforces the plan the model made: no review it declined, and a planned one even for an answer without tools", async () => {
+		const h = harness(deepseek, { reviewer: { work: [REVISE] } });
+		h.say("fix the build");
+		expect(await h.fire("agent_before_settle", settle(user("fix the build"), planned(false), step, failed, answer))).toBeUndefined();
+		expect(await h.fire("agent_before_settle", settle(user("hi"), answer))).toBeUndefined();
+		expect(h.reviewerCalls).toHaveLength(0);
+		expect((await h.fire("agent_before_settle", settle(user("fix the build"), planned(true), answer))).continue).toBe(true);
+	});
+
+	it("has no round limit: it goes on while the gaps shrink, and hands the rest to the user after two rounds without progress", async () => {
+		const gaps = (count: number) => `VERDICT: REVISE\n${Array.from({ length: count }, (_, index) => `- gap ${index + 1}`).join("\n")}`;
+		const h = harness(deepseek, { reviewer: { work: [6, 5, 4, 3, 2, 2, 2].map(gaps) } });
+		h.say("fix the build");
+		const messages: unknown[] = [user("fix the build"), step, failed, answer];
+		const verdicts: string[] = [];
+		for (let round = 1; round <= 7; round++) {
+			const result = await h.fire("agent_before_settle", settle(...messages));
+			expect(result).toEqual({ continue: true });
+			verdicts.push(h.sent.at(-1)?.message.details.verdict);
+			messages.push(committed(h), step, failed, answer);
+		}
+		expect(verdicts).toEqual(["revise", "revise", "revise", "revise", "revise", "revise", "stalled"]);
+
+		// The stalled review asks for one more answer, an honest one, and then the loop is over.
+		const stalledAt = messages.slice(0, -3);
+		expect(lastText(h.fire("context", { messages: stalledAt }))).toContain("Stop working on them");
+		expect(await h.fire("agent_before_settle", settle(...messages))).toBeUndefined();
+		expect(h.reviewerCalls).toHaveLength(14);
+		// Each later round is told what the round before it asked for.
+		expect(h.reviewerCalls[2].context.messages[0].content).toContain("- gap 6");
+	});
+
+	it("reviews every new answer after a review that found gaps, with new tool calls or without", async () => {
+		const h = harness(deepseek, { reviewer: { answer: ["VERDICT: REVISE\n- the answer says 3 tests ran, the log shows 2"] } });
+		h.say("fix the build");
+		const worked = [user("fix the build"), step, failed, answer];
+		await h.fire("agent_before_settle", settle(...worked));
+		expect(h.sent[0]?.message.details).toEqual({ verdict: "revise", gaps: ["the answer says 3 tests ran, the log shows 2"] });
+		const corrected = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "2 tests ran, both pass." }] };
+		expect(await h.fire("agent_before_settle", settle(...worked, committed(h), corrected))).toBeUndefined();
+		expect(h.sent[1]?.message.details.verdict).toBe("pass");
+		expect(h.sent[1]?.message.content).toContain("round 2 · passed");
+		expect(h.reviewerCalls[2].context.messages[0].content).toContain("The agent's final answer:\n2 tests ran, both pass.");
+	});
+
+	it("asks a reviewer once more when it gives no verdict", async () => {
+		const h = harness(deepseek, { reviewer: { work: ["I think it looks fine.", REVISE], answer: [new Error("socket hang up")] } });
+		h.say("fix the build");
+		expect(await h.fire("agent_before_settle", settle(user("fix the build"), step, failed, answer))).toEqual({ continue: true });
+		expect(h.sent[0]?.message.details.verdict).toBe("revise");
+		expect(h.reviewerCalls.map((call) => call.reviewer).sort()).toEqual(["answer", "answer", "work", "work"]);
+	});
+
+	it("does not hold the answer back when a verdict cannot be had, and does not call that a pass", async () => {
+		for (const reply of [new Error("timeout"), "I think it looks fine."]) {
+			const h = harness(deepseek, { reviewer: { answer: [reply, reply] } });
+			h.say("fix the build");
+			expect(await h.fire("agent_before_settle", settle(user("fix the build"), step, failed, answer))).toBeUndefined();
+			expect(h.sent[0]?.message.details).toEqual({ verdict: "error", gaps: [] });
+			expect(h.sent[0]?.message.content).toContain("not run");
+			expect(h.sent[0]?.message.content).toContain('the "answer" reviewer');
+		}
+		// The gaps one reviewer found still count when the other could not be had.
+		const h = harness(deepseek, { reviewer: { work: [REVISE], answer: [new Error("timeout"), new Error("timeout")] } });
+		h.say("fix the build");
+		expect((await h.fire("agent_before_settle", settle(user("fix the build"), step, failed, answer))).continue).toBe(true);
+	});
+
+	it("does not review an aborted run, or a run another extension is already continuing", async () => {
+		const h = harness(deepseek);
+		expect(await h.fire("agent_before_settle", { ...settle(user("fix"), step, failed, answer), outcome: "aborted" })).toBeUndefined();
+		expect(await h.fire("agent_before_settle", { ...settle(user("fix"), step, failed, answer), continue: true })).toBeUndefined();
+		expect(h.reviewerCalls).toHaveLength(0);
 	});
 
 	it("leaves a headless run alone unless the environment asks it in, whatever the session's switch says", async () => {
-		const settle = { outcome: "completed", continue: false, entries: [], context: { contextMessages: [user("fix"), step, failed, answer] } };
+		const handBack = settle(user("fix"), step, failed, answer);
 		const h = harness(deepseek, { hasUI: false });
 		const sections: Record<string, string> = {};
 		expect(await h.fire("before_agent_start", { messageType: "user", prompt: "fix", systemPromptOptions: { sections } })).toBeUndefined();
@@ -257,14 +421,14 @@ describe("deepseek-enhance", () => {
 		expect(h.analystCalls).toHaveLength(0);
 		expect(h.fire("context", { messages: [user("fix"), step, failed] })).toBeUndefined();
 		expect(h.fire("before_provider_request", { payload: { reasoning_effort: "high" } })).toBeUndefined();
-		expect(h.fire("agent_before_settle", settle)).toBeUndefined();
+		expect(await h.fire("agent_before_settle", handBack)).toBeUndefined();
 
 		process.env["PI_DEEPSEEK_ENHANCE_HEADLESS"] = "1";
 		try {
-			const asked = harness(deepseek, { hasUI: false, on: false });
+			const asked = harness(deepseek, { hasUI: false, on: false, reviewer: { work: [REVISE] } });
 			expect((await asked.prompt("fix")).message.customType).toBe(INTENT_TYPE);
 			expect(asked.fire("context", { messages: [user("fix"), step, failed] })).toBeDefined();
-			expect(asked.fire("agent_before_settle", settle).continue).toBe(true);
+			expect((await asked.fire("agent_before_settle", handBack)).continue).toBe(true);
 		} finally {
 			delete process.env["PI_DEEPSEEK_ENHANCE_HEADLESS"];
 		}

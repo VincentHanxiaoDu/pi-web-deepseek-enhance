@@ -2,7 +2,7 @@
   "name": "pi-web-deepseek-enhance",
   "version": "0.1.0",
   "private": true,
-  "description": "Makes DeepSeek models work like a careful agent in pi and PI WEB: an intent analysis before acting, evidence over assumption, diagnosis after failed calls, and a completion audit before handing back. Off until switched on in a session.",
+  "description": "Makes DeepSeek models work like a careful agent in pi and PI WEB: an intent analysis before acting, evidence over assumption, diagnosis after failed calls, and an independent review of the result before it is handed back. Off until switched on in a session.",
   "license": "MIT",
   "type": "module",
   "keywords": [

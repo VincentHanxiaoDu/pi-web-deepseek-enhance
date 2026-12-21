@@ -3,7 +3,7 @@
  * messages pi hands over, so a reload, a resume or a compaction cannot leave stale state behind.
  */
 
-export const AUDIT_TYPE = "deepseek-enhance-audit";
+export const REVIEW_TYPE = "deepseek-enhance-review";
 export const INTENT_TYPE = "deepseek-enhance-intent";
 
 /** The fields of pi's message union that the decisions below read. */
@@ -11,8 +11,24 @@ export interface LooseMessage {
 	role: string;
 	content?: unknown;
 	customType?: string;
+	details?: unknown;
 	isError?: boolean;
 	stopReason?: string;
+	toolCallId?: string;
+}
+
+/** What the model planned for a request before working on it. Stored with the intent analysis. */
+export interface IntentDetails {
+	review?: boolean;
+}
+
+/**
+ * One review of finished work. Stored with the review message.
+ * stalled: gaps remain and two rounds brought no progress. error: the reviewer call failed.
+ */
+export interface ReviewDetails {
+	verdict: "pass" | "revise" | "stalled" | "error";
+	gaps: string[];
 }
 
 export interface LooseEntry {
@@ -30,29 +46,63 @@ function toolCalls(message: LooseMessage): string[] {
 	return Array.isArray(message.content) ? message.content.filter((part) => part?.type === "toolCall").map((part) => String(part.name)) : [];
 }
 
-const EDIT_TOOLS = new Set(["edit", "write", "apply_patch", "multiedit"]);
-
-const isAudit = (message: LooseMessage) => message.role === "custom" && message.customType === AUDIT_TYPE;
+const isReview = (message: LooseMessage) => message.role === "custom" && message.customType === REVIEW_TYPE;
+const reviewOf = (message: LooseMessage): ReviewDetails => {
+	const details = message.details as Partial<ReviewDetails> | undefined;
+	return { verdict: details?.verdict ?? "error", gaps: Array.isArray(details?.gaps) ? details.gaps : [] };
+};
 /** Extension notes, prompt patches and summaries sit between the turns without being part of them. */
 const isTurn = (message: LooseMessage) => message.role === "user" || message.role === "assistant" || message.role === "toolResult";
 
 export interface RunState {
-	/** intent: about to answer a user message. audit: about to answer our audit. work: any later step. */
-	phase: "intent" | "work" | "audit";
+	/** intent: about to answer a user message. review: about to answer a review that found gaps. work: any later step. */
+	phase: "intent" | "work" | "review";
 	/** Model responses since the last user message. */
 	step: number;
 	/** Consecutive most-recent tool rounds that contained a failed call. */
 	failStreak: number;
-	/** Audits already sent since the last user message. */
-	audits: number;
-	/** Tool calls since the later of the last user message and the last audit. */
-	callsSinceCheck: number;
-	/** File-editing tool calls in that same span. */
-	editsSinceCheck: number;
+	/** Tool calls of the whole run. */
+	calls: number;
+	/** The reviews of this run, oldest first. */
+	reviews: ReviewDetails[];
 	/** The run ended on an ordinary text answer, not on a tool call. */
 	plainFinal: boolean;
+	/** The text of that answer. */
+	finalAnswer: string;
 	/** An intent analysis of the last user message is in the conversation. */
 	analysed: boolean;
+	/** The run's newest intent analysis: the criteria the work is reviewed against. */
+	criteria: string;
+	/** Whether the model planned a review when it read the request. Undefined: it made no plan. */
+	reviewPlanned: boolean | undefined;
+	/** The messages of the whole run. */
+	run: readonly LooseMessage[];
+	/** What the agent last said before the run: what a short request ("do it") points at. */
+	replyBefore: string;
+}
+
+const isIntent = (message: LooseMessage) => message.role === "custom" && message.customType === INTENT_TYPE;
+const callCount = (messages: readonly LooseMessage[]) => messages.reduce((total, message) => total + (message.role === "assistant" ? toolCalls(message).length : 0), 0);
+
+/**
+ * Where the run began that the user message at `start` belongs to. A message sent while the agent
+ * was working corrects the run, it does not begin one: what was planned and observed before it
+ * still counts when the work is reviewed.
+ */
+function originOf(messages: readonly LooseMessage[], start: number): number {
+	let origin = start;
+	while (origin > 0) {
+		let before = origin - 1;
+		for (; before >= 0 && messages[before]?.role !== "assistant" && messages[before]?.role !== "toolResult"; before--) {
+			// Messages sent one after the other, with no answer between them, are one request.
+			if (messages[before]?.role === "user") origin = before;
+		}
+		// The agent had handed back, or nothing came before: this message began the run.
+		if (messages[before]?.role !== "toolResult") break;
+		while (before >= 0 && messages[before]?.role !== "user") before--;
+		origin = before;
+	}
+	return origin;
 }
 
 export function deriveRun(messages: readonly LooseMessage[]): RunState {
@@ -65,47 +115,77 @@ export function deriveRun(messages: readonly LooseMessage[]): RunState {
 	}
 	const run = messages.slice(start + 1);
 	let step = 0;
-	let audits = 0;
-	let callsSinceCheck = 0;
-	let editsSinceCheck = 0;
+	const reviews: ReviewDetails[] = [];
 	const rounds: boolean[] = [];
 	for (const message of run) {
 		if (message.role === "assistant") {
 			step++;
-			const calls = toolCalls(message);
-			callsSinceCheck += calls.length;
-			editsSinceCheck += calls.filter((name) => EDIT_TOOLS.has(name)).length;
-			if (calls.length > 0) rounds.push(false);
+			if (toolCalls(message).length > 0) rounds.push(false);
 		} else if (message.role === "toolResult") {
 			if (message.isError && rounds.length > 0) rounds[rounds.length - 1] = true;
-		} else if (isAudit(message)) {
-			audits++;
-			callsSinceCheck = 0;
-			editsSinceCheck = 0;
+		} else if (isReview(message)) {
+			reviews.push(reviewOf(message));
 		}
 	}
 	let failStreak = 0;
 	for (let i = rounds.length - 1; i >= 0 && rounds[i]; i--) failStreak++;
 
-	const last = messages[messages.length - 1];
-	// Other extensions may append their own notes after the user's prompt; the model still answers the user.
+	// Other extensions may append their own notes after the user's prompt or after a review; the model still answers that.
 	const lastSpoken = [...run].reverse().find(isTurn);
-	const phase = last && isAudit(last) ? "audit" : start >= 0 && lastSpoken === undefined ? "intent" : "work";
+	const newest = [...run].reverse().find((message) => isTurn(message) || isReview(message));
+	const open = newest !== undefined && isReview(newest) && ["revise", "stalled"].includes(reviewOf(newest).verdict);
+	const phase = open ? "review" : start >= 0 && lastSpoken === undefined ? "intent" : "work";
 	const lastAssistant = [...run].reverse().find((message) => message.role === "assistant");
 	const plainFinal =
 		lastAssistant !== undefined && lastAssistant.stopReason === "stop" && toolCalls(lastAssistant).length === 0 && lastSpoken === lastAssistant;
-	const analysed = run.some((message) => message.role === "custom" && message.customType === INTENT_TYPE);
-	return { phase, step, failStreak, audits, callsSinceCheck, editsSinceCheck, plainFinal, analysed };
+	const origin = originOf(messages, start);
+	const whole = messages.slice(origin + 1);
+	const replyBefore = textOf(
+		messages
+			.slice(0, Math.max(origin, 0))
+			.reverse()
+			.find((message) => message.role === "assistant" && textOf(message.content).trim())?.content,
+	).trim();
+	const intent = [...whole].reverse().find(isIntent);
+	return {
+		phase,
+		step,
+		failStreak,
+		calls: callCount(whole),
+		reviews,
+		plainFinal,
+		finalAnswer: plainFinal ? textOf(lastAssistant?.content).trim() : "",
+		analysed: run.some(isIntent),
+		criteria: textOf(intent?.content).trim(),
+		reviewPlanned: (intent?.details as IntentDetails | undefined)?.review,
+		run: whole,
+		replyBefore,
+	};
 }
 
 /**
- * An audit is due when the model hands back work that no audit has looked at yet. An audit
- * itself runs a few checks, so after the first one only real work earns another: an edit, or
- * more calls than a verification pass makes.
+ * Whether finished work goes to the reviewers before the run ends.
+ *
+ * The model decides, when it reads the request, whether the result needs a review; when it made
+ * no plan, work done with tools is reviewed. After that every new answer is reviewed, with no
+ * fixed number of rounds: the loop ends when a review passes, or when two rounds in a row bring no
+ * progress (the review that finds this is marked stalled, and the answer to it is the last).
  */
-export function auditDue(state: RunState, maxAudits: number): boolean {
-	if (!state.plainFinal || state.audits >= maxAudits) return false;
-	return state.editsSinceCheck > 0 || state.callsSinceCheck >= (state.audits === 0 ? 1 : 8);
+export function reviewDue(state: RunState): boolean {
+	if (!state.plainFinal || state.reviewPlanned === false) return false;
+	const last = state.reviews[state.reviews.length - 1];
+	return last ? last.verdict === "revise" : state.reviewPlanned === true || state.calls > 0;
+}
+
+/**
+ * True when the newest two reviews both failed to beat the best gap count reached before them.
+ * This, not a round limit, is what ends a loop that is going nowhere: every two rounds the count
+ * must reach a new low, so a run with n gaps is reviewed at most 2n + 1 times.
+ */
+export function stalled(gapCounts: readonly number[]): boolean {
+	// With fewer than three rounds there is nothing before the last two: the minimum of nothing is Infinity.
+	const best = Math.min(...gapCounts.slice(0, -2));
+	return gapCounts.slice(-2).every((count) => count >= best);
 }
 
 /** Every user message on the session branch, oldest first. Survives compaction, unlike the model context. */

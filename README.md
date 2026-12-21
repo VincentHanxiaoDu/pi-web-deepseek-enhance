@@ -2,7 +2,8 @@
 
 Makes a DeepSeek model work like a careful agent in pi and PI WEB. It trades tokens and time for
 certainty: the model reads the request properly before it starts, checks instead of assuming,
-diagnoses a failed call before the next one, and keeps going until the work is done and verified.
+diagnoses a failed call before the next one, and keeps going until the work is done and has
+passed a review by judges that did not do it.
 
 It is off until you switch it on in a session, and it works only while that session's model name
 contains `deepseek`. With any other model it does nothing.
@@ -11,16 +12,31 @@ contains `deepseek`. With any other model it does nothing.
 
 | when | what happens |
 |---|---|
-| a user message arrives | A separate model call, at full reasoning effort, reads the message phrase by phrase and writes an intent analysis: requirements, constraints, open points, and what "done" will look like. It is shown in the conversation and is the checklist for the run. |
+| a user message arrives | A separate model call, at full reasoning effort, reads the message phrase by phrase and writes an intent analysis: requirements, constraints, open points, what "done" will look like, and whether the result needs an independent review before it is handed back (`REVIEW: yes` or `no`, with the reason). It is shown in the conversation and is the checklist for the run. |
 | before every model request | A short reminder at the end of the context: the user's words verbatim, four questions to settle before the next action (what did the last result show, what is known and what is assumed, is this the direct way, does a change rest on a guess), and the measured context usage, so that the model does not cut work short to save a window it wrongly believes is full. It is not stored: only the newest one is ever in the context. |
 | after a failed tool call | The reminder asks for the exact error, its cause and the assumption that was false, before any retry. Three failed rounds in a row: stop and change approach. |
 | every 12 steps | A checkpoint: every requirement, done or not, and the user's earlier messages to re-read. |
-| the model hands back after doing work | A completion audit: each requirement with its evidence, each claim re-checked against the present state, constraints, and whether work was left undone. Unfinished work is continued; the reply to the audit is the final answer. At most three audits per user message, and a second one only after real further work. |
-| all the time | A protocol in the system prompt: understand before acting, evidence instead of assumption, prepare before changing anything, diagnose failures, finish the job, verify before saying "done". |
+| the model hands back | The review the model planned, enforced by the extension (without a plan: whenever tools were used). Two reviewers, each a separate model call with a fresh context and one question, asked at the same time. One: is everything the user asked for done and proven, inside the constraints, with no decision taken that was the user's to make? The other: is every statement in the final answer true? They are given the user's words, the analysis written before the work began, the final answer, and the log of every tool call with what it returned. They do not see the worker's reasoning. The review is shown in the conversation; its gaps go back to the model, and the next answer is reviewed again. |
+| all the time | Seven principles in the system prompt, about 240 words: what was not observed is unknown; never present a guess as a fact; do all of what was asked and nothing beyond it; do not decide for the user; find the cause of a failure before the next attempt; keep working until every part is done and proven; send independent calls together and dependent ones in order. |
 
-The requests that decide the outcome (the first one, the one after a failure, checkpoints, the
-audit) are sent with reasoning effort `max` even when the session runs lower. Everything is
-general: nothing in it knows about a kind of task.
+The review has no limit on rounds and none on findings. It ends when both reviewers pass the work,
+or when two rounds in a row bring no progress; the open gaps then go to the user, stated plainly.
+
+The requests that decide the outcome (the first one, the one after a failure, checkpoints, the one
+after a review) are sent with reasoning effort `max` even when the session runs lower, and so are
+the extension's own calls. Everything is general: nothing in it knows about a kind of task. What
+is specific to a task (what "done" means, whether to review) the model writes itself, per request.
+
+## Who decides what
+
+The model judges. The harness guarantees.
+
+| the model decides | the extension guarantees |
+|---|---|
+| what the request means and what "done" is | that this is written down before the first step, by a call that does nothing else, and kept in the session where the worker does not edit it |
+| whether the result needs a review | that a planned review happens, whatever the worker thinks of its own work |
+| what a gap is | that the judges are not the worker, and judge from the record of what was run, not from the worker's account of it |
+| how to close a gap; which calls are independent | that the loop ends; and the facts the model cannot see: context usage, how long a call ran, how many rounds failed in a row |
 
 `docs/research.md` has the measurements behind each rule.
 
@@ -52,22 +68,35 @@ extension makes.
 
 ## Cost and limits
 
-Measured against the bare model at `max` (details in `docs/research.md`):
+Measured against the bare model at `max`, on thirteen small tasks in containers (details in
+`docs/research.md`):
 
-- Small, well-specified tasks: three times the wall time and eight times the reasoning tokens, for
-  the same result. The bare model already passes them.
-- A request that cannot be carried out without asking: the bare model guessed in 5 of 5 runs, with
-  the extension it asked in 28 of 33. It still guesses sometimes.
+- Time. Small, well-specified tasks take about six times as long, for the same result: the bare
+  model already passes them. About two fifths of that is the review, 19 seconds a round at the
+  median. The reasoning tokens go from 28 k to 700 k, most of them the reviewers'.
+- A request that cannot be carried out without asking: the bare model guessed in 5 of 5 runs,
+  with the extension it asked in 28 of 30. It still guesses sometimes.
+- What the reviewers find. On recorded hand-backs they rejected 60 of 60 from which the
+  verification had been removed. They also found a statement that the log contradicts or does not
+  show in about one final report in five that had passed its task's checker. In live runs 89 of
+  107 reviewed requests passed at once, 17 after one to three more rounds, and 1 ended with its
+  open gaps handed to the user.
+- What they miss. A guess they find plausible: of fourteen recorded runs that deleted an account
+  on a guess, they rejected nine. And the review comes after the act. It cannot undo a
+  deletion; it can only make the model say what it did.
+- The reviewers read text. They cannot run anything, and they do not see images: work whose proof
+  is a picture cannot pass on the picture.
+- A review in flight cannot be interrupted with Escape, because pi gives an extension no abort
+  signal at that point. It ends by itself, after ten minutes at the latest. When a reviewer cannot
+  be reached, the answer goes through with a note that the review did not run.
+- The loop ends on lack of progress, not on a count: two rounds in a row that do not bring the
+  number of gaps to a new low. This has been tried on small tasks only. On a long, open-ended
+  goal, watch it.
 - The rate of failed tool calls does not drop. What changes is that the model reasons after every
   failure instead of after half of them.
-- The model checks more, and some of that checking leaves the project: on a real machine an
-  enhanced run inspected the machine's own services. The extension adds text and one extra turn;
-  it does not restrict any tool.
-- On an open-ended goal it does not know when to stop. One real session whose user had asked for
-  "review, and loop until the review passes" ran for eight hours, until an outside limit ended it:
-  the critics, briefed by the model itself with no bar for passing, never passed anything, and the
-  audit sent the model back twice when it tried to hand over. There is no time limit: the extension only stops sending the model back after three
-  audits per message. Watch long runs.
+- The model checks more, and some of that checking leaves the project. When it cannot tell what
+  the user means it searches the machine, the harness's own files included, as the bare model
+  does. The extension adds text and extra turns; it does not restrict any tool.
 - Other packages keep their say in the system prompt. One that asks for the smallest possible
   change pulls against "finish and verify".
 

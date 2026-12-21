@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { AUDIT_TYPE, auditDue, clip, deriveRun, digest, type LooseMessage, modelMatches, userTexts, withEffort } from "./state.ts";
+import { evidenceLog, mergeReviews, parseReview, reviewerInput, reviewMessage, REVIEWERS } from "./review.ts";
+import { clip, deriveRun, digest, INTENT_TYPE, type LooseMessage, modelMatches, REVIEW_TYPE, type ReviewDetails, reviewDue, stalled, userTexts, withEffort } from "./state.ts";
 
 const user = (text: string): LooseMessage => ({ role: "user", content: text });
 const calls = (...names: string[]): LooseMessage => ({ role: "assistant", stopReason: "toolUse", content: names.map((name) => ({ type: "toolCall", name })) });
 const result = (isError = false): LooseMessage => ({ role: "toolResult", isError, content: [{ type: "text", text: "out" }] });
 const answer = (text = "done"): LooseMessage => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] });
-const audit: LooseMessage = { role: "custom", customType: AUDIT_TYPE, content: "audit" };
+const review = (verdict: ReviewDetails["verdict"], ...gaps: string[]): LooseMessage => ({ role: "custom", customType: REVIEW_TYPE, content: "review", details: { verdict, gaps } });
+const plan = (wanted?: boolean): LooseMessage => ({ role: "custom", customType: INTENT_TYPE, content: "**Done when**\n- the tests pass", details: wanted === undefined ? {} : { review: wanted } });
 const note: LooseMessage = { role: "custom", customType: "memory-recall", content: "note" };
 
 describe("deriveRun", () => {
@@ -20,7 +22,7 @@ describe("deriveRun", () => {
 
 	it("counts steps and calls after the last user message only", () => {
 		const run = deriveRun([user("a"), calls("bash"), result(), answer(), user("b"), calls("read", "bash"), result(), result()]);
-		expect(run).toMatchObject({ phase: "work", step: 1, callsSinceCheck: 2, plainFinal: false });
+		expect(run).toMatchObject({ phase: "work", step: 1, calls: 2, plainFinal: false });
 	});
 
 	it("counts only the unbroken run of failed tool rounds at the end", () => {
@@ -45,33 +47,184 @@ describe("deriveRun", () => {
 		expect(deriveRun([user("a"), { role: "assistant", stopReason: "error", content: [] }]).plainFinal).toBe(false);
 	});
 
-	it("restarts the work count at each audit", () => {
-		const run = deriveRun([user("a"), calls("edit"), result(), answer(), audit, calls("bash"), result(), answer()]);
-		expect(run).toMatchObject({ phase: "work", audits: 1, callsSinceCheck: 1, editsSinceCheck: 0, plainFinal: true });
-		expect(deriveRun([user("a"), calls("bash"), result(), answer(), audit]).phase).toBe("audit");
+	it("keeps what each review found, and the answer now handed back", () => {
+		const run = deriveRun([user("a"), calls("edit"), result(), answer(), review("revise", "tests not run"), calls("bash"), result(), answer("now they pass")]);
+		expect(run).toMatchObject({ phase: "work", calls: 2, plainFinal: true, finalAnswer: "now they pass" });
+		expect(run.reviews).toEqual([{ verdict: "revise", gaps: ["tests not run"] }]);
+	});
+
+	it("is in the review phase right after a review that found gaps, and nowhere after one that passed", () => {
+		const worked = [user("a"), calls("bash"), result(), answer()];
+		expect(deriveRun([...worked, review("revise", "x")]).phase).toBe("review");
+		expect(deriveRun([...worked, review("stalled", "x")]).phase).toBe("review");
+		expect(deriveRun([...worked, review("revise", "x"), note]).phase).toBe("review");
+		expect(deriveRun([...worked, review("pass")]).phase).toBe("work");
+	});
+
+	it("keeps the plan, the criteria and the evidence of the whole run when the user corrects it midway", () => {
+		const steered = deriveRun([user("old"), answer(), user("fix it"), plan(true), calls("bash"), result(), user("and keep the log"), user("in /var"), calls("edit"), result(), answer()]);
+		expect(steered).toMatchObject({ step: 2, calls: 2, analysed: false, reviewPlanned: true, criteria: "**Done when**\n- the tests pass", plainFinal: true });
+		expect(steered.run).toHaveLength(8);
+		expect(reviewDue(deriveRun([user("fix it"), plan(false), calls("bash"), result(), user("and keep the log"), calls("edit"), result(), answer()]))).toBe(false);
+		// When the user stops a run and asks again, the newest analysis is the plan.
+		expect(deriveRun([user("fix it"), plan(false), calls("bash"), result(), user("no, the other one"), plan(true), calls("edit"), result(), answer()]).reviewPlanned).toBe(true);
+		// What a short request points at is the reply before the run, not one inside it.
+		expect(deriveRun([user("old"), answer("Shall I fix it?"), user("yes"), calls("bash"), result(), user("quickly"), answer("fixed")]).replyBefore).toBe("Shall I fix it?");
+		expect(deriveRun([user("fix it"), answer("fixed")]).replyBefore).toBe("");
+		// A second message sent before the first was answered belongs to the same request.
+		expect(deriveRun([user("old"), answer(), user("fix it"), plan(true), user("in /var"), answer()]).reviewPlanned).toBe(true);
+		// A new request after a hand-back starts from nothing, and so does one that follows an aborted answer.
+		expect(deriveRun([user("fix it"), plan(true), calls("bash"), result(), answer(), user("thanks"), answer()])).toMatchObject({ calls: 0, reviewPlanned: undefined, criteria: "" });
+		// A compacted context may hold no earlier user message: then everything left is the run.
+		expect(deriveRun([{ role: "compactionSummary" }, calls("bash"), result(), user("go on"), answer()]).calls).toBe(1);
+	});
+
+	it("carries the plan and the criteria the model wrote when it read the request", () => {
+		expect(deriveRun([user("a"), plan(true), calls("bash"), result(), answer()])).toMatchObject({ analysed: true, reviewPlanned: true, criteria: "**Done when**\n- the tests pass" });
+		expect(deriveRun([user("a"), plan(false), answer()]).reviewPlanned).toBe(false);
+		expect(deriveRun([user("a"), plan(), answer()]).reviewPlanned).toBeUndefined();
+		expect(deriveRun([user("old"), plan(true), answer(), user("new"), answer()])).toMatchObject({ analysed: false, criteria: "" });
 	});
 });
 
-describe("auditDue", () => {
-	const state = (messages: LooseMessage[]) => deriveRun(messages);
+describe("reviewDue", () => {
+	const due = (...messages: LooseMessage[]) => reviewDue(deriveRun(messages));
 
-	it("audits the first hand-back after any tool call, and never a pure conversation", () => {
-		expect(auditDue(state([user("a"), calls("bash"), result(), answer()]), 3)).toBe(true);
-		expect(auditDue(state([user("hi"), answer("hello")]), 3)).toBe(false);
+	it("follows the plan the model made: a planned review happens, a declined one does not", () => {
+		expect(due(user("a"), plan(true), calls("edit"), result(), answer())).toBe(true);
+		expect(due(user("a"), plan(true), answer("it is fixed"))).toBe(true);
+		expect(due(user("a"), plan(false), calls("edit"), result(), answer())).toBe(false);
 	});
 
-	it("does not audit again when the audit only ran a few checks", () => {
-		expect(auditDue(state([user("a"), calls("bash"), result(), answer(), audit, calls("bash", "bash"), result(), result(), answer()]), 3)).toBe(false);
+	it("without a plan, reviews work done with tools and never a pure conversation", () => {
+		expect(due(user("a"), calls("bash"), result(), answer())).toBe(true);
+		expect(due(user("hi"), answer("hello"))).toBe(false);
 	});
 
-	it("audits again after real work: an edit, or more calls than a verification pass", () => {
-		const afterAudit = [user("a"), calls("bash"), result(), answer(), audit];
-		expect(auditDue(state([...afterAudit, calls("edit"), result(), answer()]), 3)).toBe(true);
-		expect(auditDue(state([...afterAudit, calls(...Array<string>(8).fill("bash")), answer()]), 3)).toBe(true);
+	it("is not due while the run is still working", () => {
+		expect(due(user("a"), plan(true), calls("bash"), result())).toBe(false);
 	});
 
-	it("stops at the limit", () => {
-		expect(auditDue(state([user("a"), calls("edit"), result(), answer(), audit, calls("edit"), result(), answer()]), 1)).toBe(false);
+	it("reviews every new answer after a review that found gaps", () => {
+		const reviewed = [user("a"), plan(true), calls("bash"), result(), answer(), review("revise", "x")];
+		expect(due(...reviewed, calls("bash"), result(), answer())).toBe(true);
+		expect(due(...reviewed, answer("which one do you mean?"))).toBe(true);
+		expect(due(...reviewed, calls("bash"), result())).toBe(false);
+	});
+
+	it("ends with a review that passed, stalled or could not run, however much work follows", () => {
+		for (const verdict of ["pass", "stalled", "error"] as const) {
+			expect(due(user("a"), plan(true), calls("bash"), result(), answer(), review(verdict), calls("edit"), result(), answer())).toBe(false);
+		}
+	});
+});
+
+describe("stalled", () => {
+	it("needs three rounds, and holds when the last two did not beat the best before them", () => {
+		expect(stalled([3, 3])).toBe(false);
+		expect(stalled([3, 3, 3])).toBe(true);
+		expect(stalled([3, 4, 3])).toBe(true);
+		expect(stalled([5, 4, 4, 4])).toBe(true);
+	});
+
+	it("lets the loop run for as long as the gaps keep reaching a new low", () => {
+		expect(stalled([5, 4, 3])).toBe(false);
+		expect(stalled([5, 5, 4])).toBe(false);
+		expect(stalled([9, 7, 8, 6, 7, 5, 6, 4])).toBe(false);
+		expect(stalled([5, 3, 4, 2])).toBe(false);
+		// One round without progress is not a stall; the second in a row is.
+		expect(stalled([3, 2, 3])).toBe(false);
+		expect(stalled([3, 2, 3, 3])).toBe(true);
+	});
+});
+
+describe("the review", () => {
+	it("asks one question of each reviewer, and gives all of them the same ground rules", () => {
+		expect(REVIEWERS.map((reviewer) => reviewer.name)).toEqual(["work", "answer"]);
+		for (const reviewer of REVIEWERS) {
+			expect(reviewer.system.match(/Your one question:/g)).toHaveLength(1);
+			expect(reviewer.system).toContain("The log is the only evidence there is.");
+			expect(reviewer.system).toContain("VERDICT: REVISE");
+		}
+	});
+
+	it("passes the work only when every reviewer passed it, and keeps every gap any of them found", () => {
+		const pass = (text: string) => ({ verdict: "pass" as const, gaps: [], text });
+		const revise = (...gaps: string[]) => ({ verdict: "revise" as const, gaps, text: "" });
+		expect(mergeReviews([pass("The work holds."), pass("The answer holds.")])).toEqual({ verdict: "pass", gaps: [], text: "The work holds.\nThe answer holds." });
+		expect(mergeReviews([revise("a"), pass("fine")])).toMatchObject({ verdict: "revise", gaps: ["a"] });
+		expect(mergeReviews([revise("a"), revise("b", "c")])).toMatchObject({ verdict: "revise", gaps: ["a", "b", "c"] });
+		// A reviewer that could not be had is no pass; the gaps another one found still stand.
+		expect(mergeReviews([pass("fine"), "the call failed"])).toBe("the call failed");
+		expect(mergeReviews(["the call failed", revise("a")])).toMatchObject({ verdict: "revise", gaps: ["a"] });
+	});
+
+	it("reads a verdict whatever the reviewer wraps it in", () => {
+		expect(parseReview("VERDICT: PASS\nEvery criterion has an observation.")).toEqual({ verdict: "pass", gaps: [], text: "Every criterion has an observation." });
+		expect(parseReview("**VERDICT: REVISE**\n- the tests were never run → run npm test\n2. the port is a guess")).toMatchObject({ verdict: "revise", gaps: ["the tests were never run → run npm test", "the port is a guess"] });
+		expect(parseReview("verdict: revise\nThe answer claims a deploy that the log does not show.")?.gaps).toEqual(["The answer claims a deploy that the log does not show."]);
+		expect(parseReview("VERDICT：REVISE\n- 测试没有运行")?.gaps).toEqual(["测试没有运行"]);
+		expect(parseReview("VERDICT: REVISE\nTwo gaps:\n- the tests were never run\n  → run npm test\n\n- the port is a guess")?.gaps).toEqual(["the tests were never run → run npm test", "the port is a guess"]);
+	});
+
+	it("has no verdict when the reviewer names none, or rejects without saying why", () => {
+		expect(parseReview("Looks good to me.")).toBeUndefined();
+		expect(parseReview("VERDICT: REVISE")).toBeUndefined();
+	});
+
+	it("does not count remarks under a pass as gaps", () => {
+		expect(parseReview("VERDICT: PASS\n- checked the tests\n- checked the commit")?.gaps).toEqual([]);
+	});
+
+	it("logs each call with what it returned, by id when the results come back out of order", () => {
+		const log = evidenceLog(
+			[
+				{ role: "assistant", content: [{ type: "toolCall", id: "a", name: "bash", arguments: { command: "npm test" } }, { type: "toolCall", id: "b", name: "read", arguments: { path: "x.ts" } }] },
+				{ role: "toolResult", toolCallId: "b", content: [{ type: "text", text: "export const x = 1;" }] },
+				{ role: "toolResult", toolCallId: "a", isError: true, content: [{ type: "text", text: "1 failed" }, { type: "image" }] },
+			],
+			1000,
+		);
+		expect(log).toBe('bash {"command":"npm test"}\n→ (failed) 1 failed [1 image(s), not shown]\n\nread {"path":"x.ts"}\n→ export const x = 1;');
+	});
+
+	it("shows what a call wrote, not only that it wrote", () => {
+		const content = `export const a = 1;\n${"// filler\n".repeat(200)}export const z = 26;`;
+		const log = evidenceLog([{ role: "assistant", content: [{ type: "toolCall", name: "write", arguments: { path: "a.js", content } }] }, { role: "toolResult", content: [{ type: "text", text: "ok" }] }], 100_000);
+		expect(log).toContain("export const z = 26;");
+		expect(log).not.toContain("omitted");
+	});
+
+	it("when the log does not fit, shortens the oldest calls first and drops them last, and says so", () => {
+		const calling = (count: number, chars: number) => {
+			const run: LooseMessage[] = [];
+			for (let i = 0; i < count; i++) run.push({ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { n: i } }] }, { role: "toolResult", content: [{ type: "text", text: "x".repeat(chars) }] });
+			return run;
+		};
+		// What was done stays visible: every call is still listed, the newest result is whole, an old one says what it lost.
+		const shortened = evidenceLog(calling(3, 1000), 2000);
+		expect(shortened).toMatch(/^bash \{"n":0\}\n→ x{225} \[…700 chars omitted…\] x{75}\n\nbash \{"n":1\}/);
+		expect(shortened).toMatch(/bash \{"n":2\}\n→ x{1000}$/);
+
+		const dropped = evidenceLog(calling(6, 100), 300);
+		expect(dropped).toMatch(/^\[the first 4 of 6 calls are not shown\]\n\nbash \{"n":4\}/);
+		expect(dropped).toContain('bash {"n":5}');
+		expect(evidenceLog([{ role: "assistant", content: [{ type: "text", text: "done" }] }], 1000)).toBe("(the agent ran no tool in this run)");
+	});
+
+	it("gives the reviewer the user's words, the criteria, the earlier gaps, the answer and the log", () => {
+		const input = reviewerInput({ earlier: ["never touch vendor/"], replyBefore: "Shall I fix the build?", requests: ["fix the build"], criteria: "- npm run build exits 0", previousGaps: ["build not run"], finalAnswer: "The build passes.", log: "bash {}\n→ ok" });
+		for (const part of ['- "never touch vendor/"', "Shall I fix the build?", '- "fix the build"', "- npm run build exits 0", "- build not run", "The build passes.", "bash {}\n→ ok"]) expect(input).toContain(part);
+		const bare = reviewerInput({ earlier: [], replyBefore: "", requests: ["x"], criteria: "", previousGaps: [], finalAnswer: "y", log: "z" });
+		expect(bare).toContain("none was written");
+		expect(bare).not.toContain("last reply");
+	});
+
+	it("shows the user what the review found", () => {
+		expect(reviewMessage({ verdict: "pass", gaps: [] }, 2, "All four criteria have an observation.")).toBe("**Review** (deepseek-enhance) · round 2 · passed\n\nAll four criteria have an observation.");
+		expect(reviewMessage({ verdict: "revise", gaps: ["a", "b"] }, 1, "")).toBe("**Review** (deepseek-enhance) · round 1 · 2 gaps\n\n- a\n- b");
+		expect(reviewMessage({ verdict: "stalled", gaps: ["a"] }, 3, "")).toContain("1 gap · no progress in two rounds");
+		expect(reviewMessage({ verdict: "error", gaps: [] }, 1, "the reviewer's call failed")).toContain("not run");
 	});
 });
 

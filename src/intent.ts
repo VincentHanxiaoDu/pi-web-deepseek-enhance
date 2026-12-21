@@ -18,6 +18,7 @@ Method
 3. Separate what the user wants DONE from what they want CHECKED or ANSWERED first ("see whether", "can you", "what is", "look at"). A question is not a licence to act.
 4. Carry over the standing rules from the earlier messages that bear on this one: what the user said must always or never be done. Quote each rule in the user's own words and keep its scope exactly as stated (which machine, which directory, which case). Two rules that seem to conflict are an open point, not something to merge. An earlier one-off request is not a constraint.
 5. For each requirement, name the observable result that proves it is met.
+6. Decide whether the finished work must pass an independent review against that list before the user sees it. Yes when a wrong or unfinished result would cost the user something they could not see at a glance: changes, deliverables, findings they will rely on. No when the result is plain to see: small talk, a simple lookup, a trivial edit.
 Do not invent requirements the user neither stated nor clearly implied.
 
 Reply in the user's language, in exactly this shape, with the four headings translated:
@@ -36,7 +37,9 @@ Reply in the user's language, in exactly this shape, with the four headings tran
 **Done when**
 - ...
 
-Each open point gets exactly one of the three endings. "Ask the user" is for a choice observation cannot make, where the readings lead to different results and guessing wrong would be costly, hard to undo, or would expose something. Write "-" under a heading that has nothing.
+REVIEW: yes — <why, in a few words>
+
+Write that last line as "REVIEW: yes" or "REVIEW: no", untranslated. Each open point gets exactly one of the three endings. "Ask the user" is for a choice observation cannot make, where the readings lead to different results and guessing wrong would be costly, hard to undo, or would expose something. Write "-" under a heading that has nothing.
 Reply with the single word ${TRIVIAL} when the message is small talk, an acknowledgement, or a follow-up so simple and unambiguous that analysis adds nothing.`;
 
 /** What the analyst reads. It is kept small on purpose: the reading depends on the user's words, not on tool output. */
@@ -47,6 +50,13 @@ export function analystInput(earlier: readonly string[], lastReply: string, mess
 	if (parts.length === 0) parts.push("There is no earlier conversation: this is the first message of the session.");
 	parts.push(`The user's new message${images > 0 ? ` (it also carries ${images} image(s) you cannot see)` : ""}:\n${message}`);
 	return parts.join("\n\n");
+}
+
+/** What the analyst planned for the hand-back. Undefined: its reply does not say. */
+export function reviewPlanOf(reply: string): boolean | undefined {
+	// The analysis is written in the user's language, and now and then the answer is too.
+	const match = reply.match(/^[\s*_>-]*REVIEW\**\s*[:：]\s*\**\s*(yes|no|是|否)/im);
+	return match ? ["yes", "是"].includes(match[1]?.toLowerCase() ?? "") : undefined;
 }
 
 export function isTrivial(reply: string): boolean {
